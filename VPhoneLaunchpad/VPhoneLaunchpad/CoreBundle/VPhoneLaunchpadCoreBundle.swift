@@ -419,16 +419,26 @@ final class VPhoneLaunchpadCoreBundle {
             }
         }
         let bundle = VPhoneLaunchpadBundleStore.bundle(version: version)
-        do {
-            try EPExecutionPolicy().addException(for: bundle)
+        let isQEMUBundle = FileManager.default.fileExists(
+            atPath: VPhoneLaunchpadBundleStore.executable(version: version, named: "vphone-vm.qemu").path,
+        )
+        if isQEMUBundle {
             update(version) {
                 $0.policy = .passed
-                $0.policyDetail = "exception"
+                $0.policyDetail = "QEMU"
             }
-        } catch {
-            update(version) {
-                $0.policy = .failed
-                $0.policyDetail = "no exception"
+        } else {
+            do {
+                try EPExecutionPolicy().addException(for: bundle)
+                update(version) {
+                    $0.policy = .passed
+                    $0.policyDetail = "exception"
+                }
+            } catch {
+                update(version) {
+                    $0.policy = .failed
+                    $0.policyDetail = "no exception"
+                }
             }
         }
 
@@ -439,7 +449,7 @@ final class VPhoneLaunchpadCoreBundle {
         do {
             try await Task.detached { try VPhoneLaunchpadHostPolicy.requireReady() }.value
             var result = try await commandLine.run(["host", "preflight", "--quiet"])
-            if result.lines.contains(where: { $0.hasPrefix("Error: AMFI blocked vphone-vm") }) {
+            if !isQEMUBundle, result.lines.contains(where: { $0.hasPrefix("Error: AMFI blocked vphone-vm") }) {
                 try await helper.allowVirtualMachine(bundleVersion: version)
                 result = try await commandLine.run(["host", "preflight", "--quiet"])
             }

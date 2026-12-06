@@ -31,6 +31,11 @@
 #include <ctype.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <errno.h>
+#endif
 
 #include <libimobiledevice-glue/collection.h>
 #include <libimobiledevice-glue/thread.h>
@@ -119,6 +124,8 @@ struct irecv_client_private {
 	int usb_alt_interface;
 	unsigned int mode;
 	int isKIS;
+	int is_vusb;
+	int vusb_fd;
 	struct irecv_device_info device_info;
 #ifndef USE_DUMMY
 #ifndef _WIN32
@@ -811,6 +818,27 @@ static int iokit_get_string_descriptor_ascii(irecv_client_t client, uint8_t desc
 static int irecv_get_string_descriptor_ascii(irecv_client_t client, uint8_t desc_index, unsigned char * buffer, int size)
 {
 #ifndef _WIN32
+	if (client && client->is_vusb) {
+		unsigned char data[256];
+		unsigned short langid = 0x0409;
+		memset(data, 0, sizeof(data));
+		memset(buffer, 0, size);
+		int r0 = irecv_usb_control_transfer(client, 0x80, 0x06, (0x03 << 8), 0, data, sizeof(data) - 1, USB_TIMEOUT);
+		if (r0 >= 4 && data[0] >= 4) {
+			langid = (unsigned short)(data[2] | (data[3] << 8));
+		}
+		memset(data, 0, sizeof(data));
+		int ret = irecv_usb_control_transfer(client, 0x80, 0x06, (0x03 << 8) | desc_index, langid, data, sizeof(data) - 1, USB_TIMEOUT);
+		if (ret < 0) return ret;
+		if (ret < 2 || data[1] != 0x03) return IRECV_E_UNKNOWN_ERROR;
+		int limit = data[0] < ret ? data[0] : ret;
+		int di = 0, si = 2;
+		for (; si + 1 < limit && di < (size - 1); si += 2) {
+			buffer[di++] = data[si + 1] ? '?' : data[si];
+		}
+		buffer[di] = 0;
+		return di;
+	}
 #ifdef HAVE_IOKIT
 	return iokit_get_string_descriptor_ascii(client, desc_index, buffer, size);
 #else
@@ -1418,9 +1446,288 @@ static void iokit_cfdictionary_set_short(CFMutableDictionaryRef dict, const void
 }
 #endif
 
+
+#ifndef _WIN32
+#define VUSB_CTRL_CMD_INFO     1
+#define VUSB_CTRL_CMD_CONTROL  2
+#define VUSB_CTRL_CMD_BULK_OUT 3
+#define VUSB_CTRL_CMD_BULK_IN  4
+#define VUSB_CTRL_CMD_RESET    5
+
+static const char *vusb_resolve_sock_path(char *buf, size_t sz)
+{
+	const char *env = getenv("VPHONE_VUSB_SOCK");
+	if (env && env[0] != '\0') {
+		snprintf(buf, sz, "%s", env);
+		return buf;
+	}
+	FILE *f = fopen("/tmp/vphone-active-vusb.json", "r");
+	if (!f) {
+		return NULL;
+	}
+	char jbuf[4096];
+	size_t n = fread(jbuf, 1, sizeof(jbuf) - 1, f);
+	fclose(f);
+	jbuf[n] = '\0';
+	const char *k = strstr(jbuf, "\"ctrl_sock\"");
+	if (!k) return NULL;
+	const char *colon = strchr(k + 11, ':');
+	if (!colon) return NULL;
+	const char *q1 = strchr(colon, '"');
+	if (!q1) return NULL;
+	q1++;
+	const char *q2 = strchr(q1, '"');
+	if (!q2 || (size_t)(q2 - q1) >= sz) return NULL;
+	memcpy(buf, q1, (size_t)(q2 - q1));
+	buf[q2 - q1] = '\0';
+	if (access(buf, F_OK) != 0) {
+		return NULL;
+	}
+	return buf;
+}
+
+static int vusb_write_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	while (len > 0) {
+		ssize_t w = send(fd, p, len, 0);
+		if (w < 0) {
+			if (errno == EINTR) continue;
+			return -1;
+		}
+		if (w == 0) return -1;
+		p += w;
+		len -= (size_t)w;
+	}
+	return 0;
+}
+
+static int vusb_read_all(int fd, void *buf, size_t len)
+{
+	uint8_t *p = (uint8_t *)buf;
+	while (len > 0) {
+		ssize_t r = recv(fd, p, len, 0);
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			return -1;
+		}
+		if (r == 0) return -1;
+		p += r;
+		len -= (size_t)r;
+	}
+	return 0;
+}
+
+static int vusb_connect_sock(const char *sock_path)
+{
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) return -1;
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+	struct timeval tv;
+	tv.tv_sec = 30;
+	tv.tv_usec = 0;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+		close(fd);
+		return -1;
+	}
+	strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static int vusb_rpc(int fd, uint8_t cmd, uint8_t ep, uint16_t flags, uint32_t val,
+                    const uint8_t *payload, uint32_t payload_len,
+                    int32_t *out_status, uint8_t *out_buf, size_t out_cap, size_t *out_len)
+{
+	uint32_t total_len = 8 + payload_len;
+	uint8_t hdr[12];
+	memcpy(hdr + 0, &total_len, 4);
+	hdr[4] = cmd;
+	hdr[5] = ep;
+	memcpy(hdr + 6, &flags, 2);
+	memcpy(hdr + 8, &val, 4);
+	if (vusb_write_all(fd, hdr, sizeof(hdr)) != 0) return -1;
+	if (payload_len > 0 && vusb_write_all(fd, payload, payload_len) != 0) return -1;
+
+	uint32_t resp_len = 0;
+	if (vusb_read_all(fd, &resp_len, 4) != 0) return -1;
+	if (resp_len < 4 || resp_len > 64 * 1024 * 1024) return -1;
+	int32_t st = 0;
+	if (vusb_read_all(fd, &st, 4) != 0) return -1;
+	size_t body_len = resp_len - 4;
+	size_t to_copy = body_len;
+	if (out_buf && out_cap > 0) {
+		if (to_copy > out_cap) to_copy = out_cap;
+		if (to_copy > 0 && vusb_read_all(fd, out_buf, to_copy) != 0) return -1;
+	} else {
+		to_copy = 0;
+	}
+	size_t rem = body_len - to_copy;
+	uint8_t discard[1024];
+	while (rem > 0) {
+		size_t chunk = rem > sizeof(discard) ? sizeof(discard) : rem;
+		if (vusb_read_all(fd, discard, chunk) != 0) return -1;
+		rem -= chunk;
+	}
+	if (out_status) *out_status = st;
+	if (out_len) *out_len = to_copy;
+	return 0;
+}
+
+static int vusb_query_info_fd(int fd, uint16_t *vid, uint16_t *pid, char *serial, size_t serial_sz)
+{
+	int32_t st = -1;
+	uint8_t buf[1024];
+	size_t blen = 0;
+	if (vusb_rpc(fd, VUSB_CTRL_CMD_INFO, 0, 0, 5000, NULL, 0, &st, buf, sizeof(buf), &blen) != 0) {
+		return -1;
+	}
+	if (st != 0 || blen < 6) {
+		return -1;
+	}
+	uint16_t v = 0, p = 0, slen = 0;
+	memcpy(&v, buf + 0, 2);
+	memcpy(&p, buf + 2, 2);
+	memcpy(&slen, buf + 4, 2);
+	if (6 + (size_t)slen > blen) slen = (uint16_t)(blen - 6);
+	if (vid) *vid = v;
+	if (pid) *pid = p;
+	if (serial && serial_sz > 0) {
+		size_t c = slen < (serial_sz - 1) ? slen : (serial_sz - 1);
+		if (c > 0) memcpy(serial, buf + 6, c);
+		serial[c] = '\0';
+	}
+	return 0;
+}
+
+static int vusb_is_supported_pid(uint16_t pid)
+{
+	switch (pid) {
+		case IRECV_K_DFU_MODE:
+		case IRECV_K_WTF_MODE:
+		case IRECV_K_RECOVERY_MODE_1:
+		case IRECV_K_RECOVERY_MODE_2:
+		case IRECV_K_RECOVERY_MODE_3:
+		case IRECV_K_RECOVERY_MODE_4:
+		case IRECV_K_PORT_DFU_MODE:
+		case KIS_PRODUCT_ID:
+			return 1;
+		default:
+			return 0;
+	}
+}
+
+static irecv_error_t vusb_open_with_ecid(irecv_client_t *pclient, uint64_t ecid, const char *sock_path)
+{
+	int fd = vusb_connect_sock(sock_path);
+	if (fd < 0) {
+		return IRECV_E_UNABLE_TO_CONNECT;
+	}
+	uint16_t vid = 0, pid = 0;
+	char serial[512];
+	if (vusb_query_info_fd(fd, &vid, &pid, serial, sizeof(serial)) != 0) {
+		close(fd);
+		return IRECV_E_NO_DEVICE;
+	}
+	if (vid != APPLE_VENDOR_ID || !vusb_is_supported_pid(pid)) {
+		close(fd);
+		return IRECV_E_NO_DEVICE;
+	}
+	irecv_client_t client = (irecv_client_t)calloc(1, sizeof(struct irecv_client_private));
+	if (!client) {
+		close(fd);
+		return IRECV_E_OUT_OF_MEMORY;
+	}
+	client->is_vusb = 1;
+	client->vusb_fd = fd;
+	client->mode = pid;
+	client->usb_config = 1;
+	irecv_load_device_info_from_iboot_string(client, serial);
+	if (ecid != 0 && client->device_info.ecid != ecid) {
+		irecv_close(client);
+		return IRECV_E_NO_DEVICE;
+	}
+	*pclient = client;
+	return IRECV_E_SUCCESS;
+}
+
+static int vusb_usb_control_transfer(irecv_client_t client, uint8_t bm_request_type, uint8_t b_request,
+                                     uint16_t w_value, uint16_t w_index, unsigned char *data,
+                                     uint16_t w_length, unsigned int timeout)
+{
+	int is_in = (bm_request_type & 0x80) != 0;
+	uint32_t out_payload_len = 8 + (is_in ? 0 : w_length);
+	uint8_t stack_buf[264];
+	uint8_t *req_buf = (out_payload_len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(out_payload_len);
+	if (!req_buf) return IRECV_E_OUT_OF_MEMORY;
+	req_buf[0] = bm_request_type;
+	req_buf[1] = b_request;
+	memcpy(req_buf + 2, &w_value, 2);
+	memcpy(req_buf + 4, &w_index, 2);
+	memcpy(req_buf + 6, &w_length, 2);
+	if (!is_in && w_length > 0 && data) {
+		memcpy(req_buf + 8, data, w_length);
+	}
+	int32_t st = -1;
+	size_t rlen = 0;
+	int rc = vusb_rpc(client->vusb_fd, VUSB_CTRL_CMD_CONTROL, 0, 0, timeout ? timeout : USB_TIMEOUT,
+	                  req_buf, out_payload_len, &st, is_in ? data : NULL, is_in ? w_length : 0, &rlen);
+	if (req_buf != stack_buf) free(req_buf);
+	if (rc != 0) return IRECV_E_NO_DEVICE;
+	if (st == 0) return is_in ? (int)rlen : (int)w_length;
+	if (st == -9) return IRECV_E_PIPE;
+	return IRECV_E_UNKNOWN_ERROR;
+}
+
+static int vusb_usb_bulk_transfer(irecv_client_t client, unsigned char endpoint,
+                                  unsigned char *data, int length, int *transferred,
+                                  unsigned int timeout)
+{
+	if (transferred) *transferred = 0;
+	if (length < 0) return -1;
+	int32_t st = -1;
+	size_t rlen = 0;
+	int rc;
+	if (endpoint & 0x80) {
+		rc = vusb_rpc(client->vusb_fd, VUSB_CTRL_CMD_BULK_IN, endpoint, 0,
+		              timeout ? timeout : USB_TIMEOUT, NULL, 0,
+		              &st, data, (size_t)length, &rlen);
+		if (rc != 0 || st < 0) return -1;
+		if (transferred) *transferred = (int)rlen;
+		return 0;
+	} else {
+		rc = vusb_rpc(client->vusb_fd, VUSB_CTRL_CMD_BULK_OUT, endpoint, 0,
+		              timeout ? timeout : USB_TIMEOUT, data, (uint32_t)length,
+		              &st, NULL, 0, NULL);
+		if (rc != 0 || st < 0) return -1;
+		if (transferred) *transferred = (int)st;
+		return 0;
+	}
+}
+#endif
+
 static int check_context(irecv_client_t client)
 {
-	if (client == NULL || client->handle == NULL) {
+	if (client == NULL) {
+		return IRECV_E_NO_DEVICE;
+	}
+#ifndef _WIN32
+	if (client->is_vusb) {
+		return (client->vusb_fd >= 0) ? IRECV_E_SUCCESS : IRECV_E_NO_DEVICE;
+	}
+#endif
+	if (client->handle == NULL) {
 		return IRECV_E_NO_DEVICE;
 	}
 
@@ -1470,6 +1777,9 @@ int irecv_usb_control_transfer(irecv_client_t client, uint8_t bm_request_type, u
 	return IRECV_E_UNSUPPORTED;
 #else
 #ifndef _WIN32
+	if (client && client->is_vusb) {
+		return vusb_usb_control_transfer(client, bm_request_type, b_request, w_value, w_index, data, w_length, timeout);
+	}
 #ifdef HAVE_IOKIT
 	return iokit_usb_control_transfer(client, bm_request_type, b_request, w_value, w_index, data, w_length, timeout);
 #else
@@ -1576,6 +1886,9 @@ IRECV_API int irecv_async_usb_control_transfer(irecv_client_t client, uint8_t bm
 	return IRECV_E_UNSUPPORTED;
 #else
 #ifndef _WIN32
+	if (client && client->is_vusb) {
+		return irecv_usb_control_transfer(client, bm_request_type, b_request, w_value, w_index, data, w_length, USB_TIMEOUT);
+	}
 #ifdef HAVE_IOKIT
 	return iokit_async_usb_control_transfer(client, bm_request_type, b_request, w_value, w_index, data, w_length, NULL);
 #else
@@ -1614,6 +1927,9 @@ IRECV_API int irecv_async_usb_control_transfer_with_cancel(irecv_client_t client
 	return IRECV_E_UNSUPPORTED;
 #else
 #ifndef _WIN32
+	if (client && client->is_vusb) {
+		return irecv_usb_control_transfer(client, bm_request_type, b_request, w_value, w_index, data, w_length, u_time ? (u_time / 1000 + 1) : 1000);
+	}
 	irecv_error_t error;
 	struct irecv_async_transfer transfer;
 	memset(&transfer, 0, sizeof(struct irecv_async_transfer));
@@ -1827,6 +2143,9 @@ int irecv_usb_bulk_transfer(irecv_client_t client,
 	int ret;
 
 #ifndef _WIN32
+	if (client && client->is_vusb) {
+		return vusb_usb_bulk_transfer(client, endpoint, data, length, transferred, timeout);
+	}
 #ifdef HAVE_IOKIT
 	return iokit_usb_bulk_transfer(client, endpoint, data, length, transferred, timeout);
 #else
@@ -1861,6 +2180,9 @@ IRECV_API int irecv_usb_interrupt_transfer(irecv_client_t client,
 	int ret;
 
 #ifndef _WIN32
+	if (client && client->is_vusb) {
+		return vusb_usb_bulk_transfer(client, endpoint, data, length, transferred, timeout);
+	}
 #ifdef HAVE_IOKIT
 	return iokit_usb_interrupt_transfer(client, endpoint, data, length, transferred, timeout);
 #else
@@ -2159,11 +2481,18 @@ irecv_error_t irecv_open_with_ecid(irecv_client_t* pclient, uint64_t ecid)
 		irecv_set_debug_level(libirecovery_debug);
 	}
 #ifndef _WIN32
+	{
+		char vusb_sock[512];
+		if (vusb_resolve_sock_path(vusb_sock, sizeof(vusb_sock)) != NULL) {
+			error = vusb_open_with_ecid(pclient, ecid, vusb_sock);
+		} else {
 #ifdef HAVE_IOKIT
-	error = iokit_open_with_ecid(pclient, ecid);
+			error = iokit_open_with_ecid(pclient, ecid);
 #else
-	error = libusb_open_with_ecid(pclient, ecid);
+			error = libusb_open_with_ecid(pclient, ecid);
 #endif
+		}
+	}
 #else
 	error = win32_open_with_ecid(pclient, ecid);
 #endif
@@ -2183,13 +2512,15 @@ irecv_error_t irecv_open_with_ecid(irecv_client_t* pclient, uint64_t ecid)
 	}
 
 #ifdef HAVE_IOKIT
-	error = (*client->handle)->CreateDeviceAsyncEventSource(client->handle, &client->async_event_source);
-	if (error != IRECV_E_SUCCESS) {
-		free(client);
-		*pclient = NULL;
-		return error;
+	if (!client->is_vusb) {
+		error = (*client->handle)->CreateDeviceAsyncEventSource(client->handle, &client->async_event_source);
+		if (error != IRECV_E_SUCCESS) {
+			free(client);
+			*pclient = NULL;
+			return error;
+		}
+		CFRunLoopAddSource(CFRunLoopGetCurrent(), client->async_event_source, kCFRunLoopDefaultMode);
 	}
-	CFRunLoopAddSource(CFRunLoopGetCurrent(), client->async_event_source, kCFRunLoopDefaultMode);
 #endif
 
 	if (client->mode == IRECV_K_DFU_MODE || client->mode == IRECV_K_PORT_DFU_MODE || client->mode == IRECV_K_WTF_MODE || client->mode == KIS_PRODUCT_ID) {
@@ -2259,6 +2590,10 @@ irecv_error_t irecv_usb_set_configuration(irecv_client_t client, int configurati
 
 #ifndef _WIN32
 	debug("Setting to configuration %d\n", configuration);
+	if (client->is_vusb) {
+		client->usb_config = configuration;
+		return IRECV_E_SUCCESS;
+	}
 
 #ifdef HAVE_IOKIT
 	IOReturn result;
@@ -2377,6 +2712,14 @@ irecv_error_t irecv_usb_set_interface(irecv_client_t client, int usb_interface, 
 
 	debug("Setting to interface %d:%d\n", usb_interface, usb_alt_interface);
 #ifndef _WIN32
+	if (client->is_vusb) {
+		if (usb_interface == 1) {
+			(void)irecv_usb_control_transfer(client, 0x01, 0x0B, (uint16_t)usb_alt_interface, (uint16_t)usb_interface, NULL, 0, USB_TIMEOUT);
+		}
+		client->usb_interface = usb_interface;
+		client->usb_alt_interface = usb_alt_interface;
+		return IRECV_E_SUCCESS;
+	}
 #ifdef HAVE_IOKIT
 	if (iokit_usb_set_interface(client, usb_interface, usb_alt_interface) < 0) {
 		return IRECV_E_USB_INTERFACE;
@@ -2415,6 +2758,11 @@ irecv_error_t irecv_reset(irecv_client_t client)
 		return IRECV_E_NO_DEVICE;
 
 #ifndef _WIN32
+	if (client->is_vusb) {
+		int32_t st = 0;
+		(void)vusb_rpc(client->vusb_fd, VUSB_CTRL_CMD_RESET, 0, 0, 5000, NULL, 0, &st, NULL, 0, NULL);
+		return IRECV_E_SUCCESS;
+	}
 #ifdef HAVE_IOKIT
 	IOReturn result;
 
@@ -3003,6 +3351,97 @@ struct _irecv_event_handler_info {
 static void *_irecv_event_handler(void* data)
 {
 	struct _irecv_event_handler_info* info = (struct _irecv_event_handler_info*)data;
+#ifndef _WIN32
+	{
+		char vusb_sock[512];
+		if (vusb_resolve_sock_path(vusb_sock, sizeof(vusb_sock)) != NULL) {
+			int first_pass = 1;
+			struct irecv_usb_device_info *cur_dev = NULL;
+			uint16_t cur_pid = 0;
+			char cur_serial[512];
+			cur_serial[0] = '\0';
+
+			for (;;) {
+				int attached = 0;
+				uint16_t vid = 0, pid = 0;
+				char serial[512];
+				serial[0] = '\0';
+
+				if (vusb_resolve_sock_path(vusb_sock, sizeof(vusb_sock)) != NULL) {
+					int fd = vusb_connect_sock(vusb_sock);
+					if (fd >= 0) {
+						if (vusb_query_info_fd(fd, &vid, &pid, serial, sizeof(serial)) == 0 &&
+						    vid == APPLE_VENDOR_ID && vusb_is_supported_pid(pid)) {
+							attached = 1;
+						}
+						close(fd);
+					}
+				}
+
+				int changed = 0;
+				if (attached != (cur_dev != NULL)) {
+					changed = 1;
+				} else if (attached && (pid != cur_pid || strcmp(serial, cur_serial) != 0)) {
+					changed = 1;
+				}
+
+				if (changed) {
+					mutex_lock(&device_mutex);
+					if (cur_dev != NULL) {
+						_irecv_handle_device_remove(cur_dev);
+						cur_dev = NULL;
+						cur_pid = 0;
+						cur_serial[0] = '\0';
+					}
+					if (attached) {
+						struct irecv_client_private tmp_cli;
+						memset(&tmp_cli, 0, sizeof(tmp_cli));
+						tmp_cli.mode = pid;
+						irecv_load_device_info_from_iboot_string(&tmp_cli, serial);
+						struct irecv_usb_device_info *di = (struct irecv_usb_device_info *)calloc(1, sizeof(*di));
+						if (di) {
+							memcpy(&di->device_info, &tmp_cli.device_info, sizeof(struct irecv_device_info));
+							di->location = 0x56555342u;
+							di->alive = 1;
+							di->mode = pid;
+							collection_add(&devices, di);
+							cur_dev = di;
+							cur_pid = pid;
+							snprintf(cur_serial, sizeof(cur_serial), "%s", serial);
+
+							irecv_device_event_t ev;
+							ev.type = IRECV_DEVICE_ADD;
+							ev.mode = di->mode;
+							ev.device_info = &di->device_info;
+							mutex_lock(&listener_mutex);
+							FOREACH(struct irecv_device_event_context *ctx, &listeners) {
+								ctx->callback(&ev, ctx->user_data);
+							} ENDFOREACH
+							mutex_unlock(&listener_mutex);
+						}
+					}
+					mutex_unlock(&device_mutex);
+				}
+
+				if (first_pass) {
+					first_pass = 0;
+					mutex_lock(&(info->startup_mutex));
+					cond_signal(&(info->startup_cond));
+					mutex_unlock(&(info->startup_mutex));
+				}
+
+				mutex_lock(&listener_mutex);
+				int nlisteners = collection_count(&listeners);
+				mutex_unlock(&listener_mutex);
+				if (nlisteners == 0) {
+					break;
+				}
+				usleep(250000);
+			}
+			return NULL;
+		}
+	}
+#endif
 #ifdef _WIN32
 	struct collection newDevices;
 	const GUID *guids[] = { &GUID_DEVINTERFACE_KIS, &GUID_DEVINTERFACE_PORTDFU, &GUID_DEVINTERFACE_DFU, &GUID_DEVINTERFACE_IBOOT, NULL };
@@ -3403,6 +3842,12 @@ static irecv_error_t irecv_cleanup(irecv_client_t client)
 			client->disconnected_callback(client, &event);
 		}
 #ifndef _WIN32
+		if (client->is_vusb) {
+			if (client->vusb_fd >= 0) {
+				close(client->vusb_fd);
+				client->vusb_fd = -1;
+			}
+		} else {
 #ifdef HAVE_IOKIT
 		if (client->usbInterface) {
 			(*client->usbInterface)->USBInterfaceClose(client->usbInterface);
@@ -3427,6 +3872,7 @@ static irecv_error_t irecv_cleanup(irecv_client_t client)
 			client->handle = NULL;
 		}
 #endif
+		}
 #else
 		CloseHandle(client->handle);
 #endif

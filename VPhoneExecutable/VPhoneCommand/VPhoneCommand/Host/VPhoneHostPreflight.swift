@@ -7,6 +7,9 @@ import VPhoneCoreKit
 /// not give a false positive.
 enum VPhoneHostPreflight {
     static func check() throws -> VPhoneGuestLaunchPlanner {
+        if VPhoneGuestLaunchPlanner.isQEMUBackend() {
+            return try VPhoneGuestLaunchPlanner()
+        }
         let probe = try VPhoneProcessRunner.runCapturing(
             URL(fileURLWithPath: "/usr/sbin/sysctl"), ["-n", "kern.hv_vmm_present"],
         )

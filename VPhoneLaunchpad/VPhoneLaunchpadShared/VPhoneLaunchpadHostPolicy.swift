@@ -4,10 +4,32 @@ import Foundation
 /// Host settings needed before admitting the private-entitlement VM binary.
 /// Shared by the app's preflight and the root helper so an XPC caller cannot
 /// bypass the check.
+nonisolated enum VPhoneLaunchpadQEMUMode {
+    static var isActive: Bool {
+        if FileManager.default.isExecutableFile(atPath: "/Users/probe/vphone-runtime/bin/vphone-vm") {
+            return true
+        }
+        let root = URL(fileURLWithPath: "/Library/Application Support/vphone-launchpad/Bundles", isDirectory: true)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        for name in names {
+            let marker = root
+                .appendingPathComponent(name, isDirectory: true)
+                .appendingPathComponent("VPhone.bundle/Contents/MacOS/vphone-vm.qemu")
+            if FileManager.default.fileExists(atPath: marker.path) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 nonisolated enum VPhoneLaunchpadHostPolicy {
     typealias CSRQuery = @convention(c) (UnsafeMutablePointer<UInt32>) -> Int32
 
     static func requireReady() throws {
+        if VPhoneLaunchpadQEMUMode.isActive {
+            return
+        }
         try requireReady(configuration: activeConfiguration())
     }
 

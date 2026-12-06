@@ -211,6 +211,9 @@ final class VPhoneLaunchpadHostSetup {
     /// request, so that request is what decides; the reported status only
     /// names a refusal, or answers when syspolicyd could not be asked.
     private func developerTools() -> (VPhoneLaunchpadStatus, String) {
+        if VPhoneLaunchpadQEMUMode.isActive {
+            return (.passed, "Not required (QEMU)")
+        }
         let reported = EPDeveloperTool().authorizationStatus
         switch Self.developerToolGrant() {
         case true?:
@@ -251,7 +254,10 @@ final class VPhoneLaunchpadHostSetup {
     }
 
     private func helperStatus() -> (VPhoneLaunchpadStatus, String) {
-        switch helper.state {
+        if VPhoneLaunchpadQEMUMode.isActive {
+            return (.passed, "QEMU backend (no helper needed)")
+        }
+        return switch helper.state {
         case .unknown:
             (.running, String(localized: "Checking…"))
         case .notInstalled:
@@ -277,7 +283,10 @@ final class VPhoneLaunchpadHostSetup {
     }
 
     private nonisolated static func appleSilicon() -> (VPhoneLaunchpadStatus, String) {
-        sysctlInt("hw.optional.arm64") == 1 ? (.passed, "arm64") : (.failed, String(localized: "Intel Macs are not supported"))
+        if VPhoneLaunchpadQEMUMode.isActive {
+            return (.passed, "QEMU + reims-vgpu (Metal)")
+        }
+        return sysctlInt("hw.optional.arm64") == 1 ? (.passed, "arm64") : (.failed, String(localized: "Intel Macs are not supported"))
     }
 
     private nonisolated static func macOSVersion() -> (VPhoneLaunchpadStatus, String) {
@@ -287,6 +296,9 @@ final class VPhoneLaunchpadHostSetup {
     }
 
     private nonisolated static func physicalMac() -> (VPhoneLaunchpadStatus, String) {
+        if VPhoneLaunchpadQEMUMode.isActive {
+            return (.passed, "QEMU + reims-vgpu (Metal)")
+        }
         let present = sysctlInt("kern.hv_vmm_present") ?? 0
         return present == 0
             ? (.passed, String(localized: "Not a virtual machine"))

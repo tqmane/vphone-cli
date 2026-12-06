@@ -110,7 +110,7 @@ public struct VPhoneVirtualMachineCreator {
         case .identifier: !options.skipsFirstBoot
         case .none, .automatic: true
         }
-        if startsGuest, Self.isNestedVMHost() {
+        if startsGuest, !VPhoneGuestLaunchPlanner.isQEMUBackend(), Self.isNestedVMHost() {
             throw VPhoneVirtualMachineCreationError.nestedVirtualization
         }
 
@@ -580,11 +580,24 @@ public struct VPhoneVirtualMachineCreator {
         let (dfuExe, dfuArgs) = try requireLauncher().plan(["--config", configURL.path, "--dfu"])
         trace("spawn \(dfuExe.path) \(dfuArgs.joined(separator: " ")) (guest serial: off)", v)
         let socketPath = bundleURL.appendingPathComponent("vphone.sock").path
+        let isQEMU = VPhoneGuestLaunchPlanner.isQEMUBackend()
+        let prevVusb = getenv("VPHONE_VUSB_SOCK").map { String(cString: $0) }
+        let prevMux = getenv("USBMUXD_SOCKET_ADDRESS").map { String(cString: $0) }
+        if isQEMU {
+            let ctrlSock = bundleURL.appendingPathComponent(".vusb-ctrl.sock").path
+            let muxSock = "UNIX:" + bundleURL.appendingPathComponent(".usbmuxd.sock").path
+            setenv("VPHONE_VUSB_SOCK", ctrlSock, 1)
+            setenv("USBMUXD_SOCKET_ADDRESS", muxSock, 1)
+        }
         let dfu = VPhoneManagedProcess(dfuExe, dfuArgs, cwd: bundleURL, echo: false)
         try dfu.start()
         defer {
             dfu.terminate()
             _ = unlink(socketPath)
+            if isQEMU {
+                if let prevVusb { setenv("VPHONE_VUSB_SOCK", prevVusb, 1) } else { unsetenv("VPHONE_VUSB_SOCK") }
+                if let prevMux { setenv("USBMUXD_SOCKET_ADDRESS", prevMux, 1) } else { unsetenv("USBMUXD_SOCKET_ADDRESS") }
+            }
         }
 
         let (udid, ecid) = try loadDeviceIdentity(bundleURL: bundleURL)
@@ -752,7 +765,8 @@ public struct VPhoneVirtualMachineCreator {
             vm.terminate()
             _ = unlink(socketPath)
         }
-        let deadline = Date().addingTimeInterval(300)
+        let bootTimeout: TimeInterval = VPhoneGuestLaunchPlanner.isQEMUBackend() ? 900 : 300
+        let deadline = Date().addingTimeInterval(bootTimeout)
         while Date() < deadline {
             switch vm.waitForOutput(matching: "(?i:\(VPhoneBootPatterns.panicRegex))", timeout: 0) {
             case .matched:
