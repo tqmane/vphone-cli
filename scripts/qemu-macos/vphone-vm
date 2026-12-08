@@ -778,6 +778,7 @@ def main():
         mode_lbl = 'DFU' if args.dfu else 'normal'
         log(f'launching QEMU ({mode_lbl}): {" ".join(qemu_args[:12])} ...')
         qemu_proc = subprocess.Popen(qemu_args, env=env)
+        env_symlinks = []
         if args.dfu:
             mux_proc = subprocess.Popen([
                 sys.executable, VUSB_MUXD,
@@ -786,6 +787,27 @@ def main():
                 "--usbmuxd-sock", usbmuxd_path,
             ], env=env)
             children.append(mux_proc)
+            # Mirror vusb-muxd sockets to VPHONE_VUSB_SOCK / USBMUXD_SOCKET_ADDRESS when set by vphone-cli
+            env_ctrl = os.environ.get("VPHONE_VUSB_SOCK", "").strip()
+            if env_ctrl and os.path.abspath(env_ctrl) != os.path.abspath(vusb_ctrl_path):
+                try:
+                    if os.path.lexists(env_ctrl):
+                        os.unlink(env_ctrl)
+                    os.symlink(vusb_ctrl_path, env_ctrl)
+                    env_symlinks.append(env_ctrl)
+                except Exception as e:
+                    log(f"warn: symlink {env_ctrl} -> {vusb_ctrl_path}: {e}")
+            env_mux_raw = os.environ.get("USBMUXD_SOCKET_ADDRESS", "").strip()
+            if env_mux_raw.startswith("UNIX:"):
+                env_mux = env_mux_raw[5:].strip()
+                if env_mux and os.path.abspath(env_mux) != os.path.abspath(usbmuxd_path):
+                    try:
+                        if os.path.lexists(env_mux):
+                            os.unlink(env_mux)
+                        os.symlink(usbmuxd_path, env_mux)
+                        env_symlinks.append(env_mux)
+                    except Exception as e:
+                        log(f"warn: symlink {env_mux} -> {usbmuxd_path}: {e}")
             try:
                 active_tmp = f"/tmp/vphone-active-vusb.{os.getpid()}.tmp"
                 with open(active_tmp, "w", encoding="utf-8") as af:
@@ -825,8 +847,8 @@ def main():
                         os.unlink("/tmp/vphone-active-vusb.json")
             except Exception:
                 pass
-        for sockf in (vsock_path, vusb_path, vusb_ctrl_path, usbmuxd_path, ram_path):
-            if os.path.exists(sockf):
+        for sockf in list(locals().get("env_symlinks", [])) + [vsock_path, vusb_path, vusb_ctrl_path, usbmuxd_path, qmp_path, ram_path]:
+            if os.path.lexists(sockf):
                 try:
                     os.unlink(sockf)
                 except Exception:
