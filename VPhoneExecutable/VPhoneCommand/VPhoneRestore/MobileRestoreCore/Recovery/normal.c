@@ -32,6 +32,7 @@
 #include <usbmuxd.h>
 
 #include "common.h"
+#include "../Core/vphone_linux_timeout.h"
 #include "normal.h"
 #include "recovery.h"
 
@@ -254,7 +255,7 @@ int normal_enter_recovery(struct idevicerestore_client_t* client)
 
 	mutex_lock(&client->device_event_mutex);
 	logger(LL_DEBUG, "Waiting for device to disconnect...\n");
-	cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, 60000);
+	cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, vphone_linux_timeout(60000));
 	if (client->mode == MODE_NORMAL || (client->flags & FLAG_QUIT)) {
 		mutex_unlock(&client->device_event_mutex);
 		logger(LL_ERROR, "Failed to place device in recovery mode\n");
@@ -262,7 +263,7 @@ int normal_enter_recovery(struct idevicerestore_client_t* client)
 	}
 
 	logger(LL_DEBUG, "Waiting for device to connect in recovery mode...\n");
-	cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, 60000);
+	cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, vphone_linux_timeout(60000));
 	if (client->mode != MODE_RECOVERY || (client->flags & FLAG_QUIT)) {
 		mutex_unlock(&client->device_event_mutex);
 		logger(LL_ERROR, "Failed to enter recovery mode\n");

@@ -23,6 +23,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include "../Core/vphone_linux_timeout.h"
 #include <string.h>
 #include <unistd.h>
 #include <libirecovery.h>
@@ -235,7 +236,7 @@ int recovery_enter_restore(struct idevicerestore_client_t* client, plist_t build
 	}
 
 	logger(LL_DEBUG, "Waiting for device to disconnect...\n");
-	cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, 30000);
+	cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, vphone_linux_timeout(30000));
 	if (client->mode == MODE_RECOVERY || (client->flags & FLAG_QUIT)) {
 		mutex_unlock(&client->device_event_mutex);
 		logger(LL_ERROR, "Failed to place device in restore mode\n");

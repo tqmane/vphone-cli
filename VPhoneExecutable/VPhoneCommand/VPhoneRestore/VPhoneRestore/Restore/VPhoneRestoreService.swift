@@ -59,6 +59,7 @@ public enum VPhoneRestoreService {
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: cacheDirectory) }
 
+        try withQEMUVusbEnvironmentIfNeeded(vmDir: vmDir) {
         try VPhoneRestoreRunner.run(
             VPhoneRestoreOptions(
                 restoreDirectory: restoreDirectory,
@@ -71,6 +72,7 @@ public enum VPhoneRestoreService {
             ),
             onEvent: onEvent,
         )
+        }
 
         let written = try locateWrittenSHSH(under: cacheDirectory, requestedECID: ecid)
         let onDisk = try Data(contentsOf: written, options: .mappedIfSafe)
@@ -112,6 +114,7 @@ public enum VPhoneRestoreService {
             onEvent(.log(level: .notice, message: "[+] Using cached SHSH: \(ticketPath.path)"))
         }
 
+        try withQEMUVusbEnvironmentIfNeeded(vmDir: vmDir) {
         try VPhoneRestoreRunner.run(
             VPhoneRestoreOptions(
                 restoreDirectory: restoreDirectory,
@@ -128,6 +131,42 @@ public enum VPhoneRestoreService {
             ),
             onEvent: onEvent,
         )
+        }
+    }
+
+    private static func withQEMUVusbEnvironmentIfNeeded<T>(vmDir: URL, _ body: () throws -> T) throws -> T {
+        if let existing = getenv("VPHONE_VUSB_SOCK"), existing[0] != 0 {
+            return try body()
+        }
+        var ctrlSock: String?
+        var muxSock: String?
+        let localCtrl = vmDir.appendingPathComponent(".vusb-ctrl.sock").path
+        let localMux = vmDir.appendingPathComponent(".usbmuxd.sock").path
+        if FileManager.default.fileExists(atPath: localCtrl) {
+            ctrlSock = localCtrl
+            muxSock = localMux
+        } else if let data = try? Data(contentsOf: URL(fileURLWithPath: "/tmp/vphone-active-vusb.json")),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let c = obj["ctrl_sock"] as? String,
+                  FileManager.default.fileExists(atPath: c)
+        {
+            ctrlSock = c
+            muxSock = obj["usbmuxd_sock"] as? String
+        }
+        guard let ctrlSock else {
+            return try body()
+        }
+        let prevVusb = getenv("VPHONE_VUSB_SOCK").map { String(cString: $0) }
+        let prevMux = getenv("USBMUXD_SOCKET_ADDRESS").map { String(cString: $0) }
+        setenv("VPHONE_VUSB_SOCK", ctrlSock, 1)
+        if let muxSock {
+            setenv("USBMUXD_SOCKET_ADDRESS", "UNIX:" + muxSock, 1)
+        }
+        defer {
+            if let prevVusb { setenv("VPHONE_VUSB_SOCK", prevVusb, 1) } else { unsetenv("VPHONE_VUSB_SOCK") }
+            if let prevMux { setenv("USBMUXD_SOCKET_ADDRESS", prevMux, 1) } else { unsetenv("USBMUXD_SOCKET_ADDRESS") }
+        }
+        return try body()
     }
 
     // MARK: - Helpers

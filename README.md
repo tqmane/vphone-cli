@@ -37,6 +37,29 @@ create a machine until I confirm the firmware and the free disk space. When a
 step needs me, tell me exactly what to do and wait.
 ```
 
+## Intel (x86_64) macOS (QEMU + reims-vgpu)
+
+On Intel (x86_64) Macs where Apple's Virtualization.framework cannot run arm64 iOS guests directly, you can run virtual iPhones with full Metal-accelerated rendering (`reims-vgpu`) and manage them through the same **VPhoneLaunchpad.app** / `vphone-launchpad-cli` workflow:
+
+```sh
+git clone -b qemu-macos-x86_64 https://github.com/tqmane/vphone-cli.git ~/vphone-dev/vphone-cli
+bash ~/vphone-dev/vphone-cli/scripts/qemu-macos/install.sh
+```
+
+See [`scripts/qemu-macos/README.md`](scripts/qemu-macos/README.md) for device management, TCG watchdog tuning, Sileo / RootHide package environment setup, and troubleshooting.
+
+### Let an Agent Install It (Intel macOS)
+
+```text
+Set up vphone on this Intel (x86_64) Mac. Clone
+https://github.com/tqmane/vphone-cli (branch qemu-macos-x86_64) and read
+scripts/qemu-macos/README.md, then run scripts/qemu-macos/install.sh to build
+reims-vgpu and qemu-vphone, wire VPhoneLaunchpad / VPhone.bundle to the QEMU
+runtime, configure /private/tmp/vphone-shm, and verify with
+`scripts/qemu-macos/install.sh --check`. Do not change SIP, AMFI, or host
+security settings, and ask before creating a VM or spending disk space.
+```
+
 ## Acknowledgements
 
 - [wh1te4ever/super-tart-vphone-writeup](https://github.com/wh1te4ever/super-tart-vphone-writeup)

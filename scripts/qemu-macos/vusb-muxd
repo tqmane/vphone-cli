@@ -1,0 +1,933 @@
+#!/usr/bin/env python3
+"""Pure-userspace USB bridge for QEMU vresearch-vusb on macOS (zero kexts!).
+
+Connects to QEMU vresearch-vusb Unix socket (--vusb-sock) and exposes:
+  1. --ctrl-sock    : Simple framed control/bulk RPC for our libirecovery vusb backend
+                      (used during DFU 05ac:1227 and Recovery 05ac:1281 stages).
+  2. --usbmuxd-sock : Standard Apple usbmuxd plist/binary Unix socket protocol
+                      (used by libusbmuxd / idevicerestore during RestoreOS 05ac:12a8/12ac,
+                       implementing AppleUSBDeviceMux v2 0xfeedface TCP-over-USB with
+                       32 KiB max USB transfer + ZLP!).
+"""
+import argparse
+import asyncio
+import collections
+import errno
+import os
+import plistlib
+import socket
+import struct
+import sys
+import time
+import uuid
+
+# QEMU vresearch-vusb wire constants (hw/vmapple/vusb.c)
+MSG_DATA = 1
+MSG_RESET = 2
+MSG_ABORT = 3
+
+CODE_DATA = 1
+CODE_STALL = 2
+CODE_NAK = 3
+CODE_RESET = 4
+CODE_ABORT = 5
+CODE_DRIVER_RESET = 6
+
+# ctrl-sock commands (between libirecovery and vusb-muxd)
+# Request:  <u32 total_len><u8 cmd><u8 ep><u16 flags><u32 wval_or_timeout><payload>
+# Response: <u32 total_len><i32 status><payload>
+CTRL_CMD_INFO = 1
+CTRL_CMD_CONTROL = 2  # payload = 8-byte SETUP + out_data (if host->dev)
+CTRL_CMD_BULK_OUT = 3 # payload = data (ep in header)
+CTRL_CMD_BULK_IN = 4  # flags/wval = requested length (ep in header)
+CTRL_CMD_RESET = 5
+CTRL_CMD_ABORT = 6
+
+# Apple USB Mux v2 constants
+MUX_MAGIC = 0xFEEDFACE
+MUX_PROTO_VERSION = 0
+MUX_PROTO_CONTROL = 1
+MUX_PROTO_SETUP = 2
+MUX_PROTO_TCP = 6
+USB_MTU = 32768  # AppleUSBDeviceMux 32 KiB buffer limit!
+TCP_MAX_PAYLOAD = USB_MTU - 16 - 20  # 32732 (rounded down to 32256 for safety)
+USB_MPS = 512
+
+TH_FIN = 0x01
+TH_SYN = 0x02
+TH_RST = 0x04
+TH_ACK = 0x10
+
+# usbmuxd Unix socket protocol constants
+USBMUXD_RESULT = 1
+USBMUXD_CONNECT = 2
+USBMUXD_LISTEN = 3
+USBMUXD_DEVICE_ADD = 4
+USBMUXD_DEVICE_REMOVE = 5
+USBMUXD_PLIST = 8
+
+DEBUG = bool(os.environ.get("VUSB_DEBUG"))
+
+def log(msg):
+    line = f"[{time.strftime('%H:%M:%S')}] [vusb-muxd] {msg}\n"
+    sys.stderr.write(line)
+    sys.stderr.flush()
+    try:
+        with open("/tmp/vusb-muxd.log", "a", encoding="utf-8") as lf:
+            lf.write(line)
+    except Exception:
+        pass
+
+def dlog(msg):
+    if DEBUG:
+        log(msg)
+
+class VusbLink:
+    """Async client to QEMU vresearch-vusb chardev socket."""
+    def __init__(self, sock_path):
+        self.sock_path = sock_path
+        self.reader = None
+        self.writer = None
+        self.lock = asyncio.Lock()
+        self.ep_waiters = {}   # ep -> deque[Future]
+        self.reset_waiters = []
+        self.abort_waiters = {}
+        self.on_driver_reset = None
+        self.connected = False
+        self.rx_task = None
+
+    async def connect(self):
+        deadline = time.monotonic() + 120.0
+        while time.monotonic() < deadline:
+            if os.path.exists(self.sock_path):
+                try:
+                    self.reader, self.writer = await asyncio.open_unix_connection(self.sock_path, limit=262144)
+                    self.connected = True
+                    log(f"connected to QEMU vusb socket {self.sock_path}")
+                    self.rx_task = asyncio.create_task(self._rx_loop())
+                    return
+                except OSError:
+                    pass
+            await asyncio.sleep(0.2)
+        raise RuntimeError(f"timed out connecting to {self.sock_path}")
+
+    async def send_raw(self, ep, typ, payload=b""):
+        msg = struct.pack("<IBB", len(payload), ep, typ) + payload
+        self.writer.write(msg)
+        await self.writer.drain()
+
+    async def _rx_loop(self):
+        try:
+            while True:
+                hdr = await self.reader.readexactly(4)
+                (n,) = struct.unpack("<I", hdr)
+                if n == 0:
+                    continue
+                body = await self.reader.readexactly(n)
+                code = body[0]
+                ep = body[1] if n >= 2 else 0
+                data = body[2:] if n >= 2 else b""
+                dlog(f"<- code={code} ep=0x{ep:02x} len={len(data)}")
+                if code == CODE_DRIVER_RESET:
+                    log("guest driver reset (stage transition!)")
+                    self._fail_all_waiters(ConnectionResetError("driver reset"))
+                    if self.on_driver_reset:
+                        asyncio.create_task(self.on_driver_reset())
+                elif code == CODE_RESET:
+                    while self.reset_waiters:
+                        f = self.reset_waiters.pop(0)
+                        if not f.done():
+                            f.set_result(True)
+                elif code == CODE_ABORT:
+                    q = self.abort_waiters.get(ep, [])
+                    while q:
+                        f = q.pop(0)
+                        if not f.done():
+                            f.set_result(True)
+                elif code in (CODE_DATA, CODE_STALL, CODE_NAK):
+                    q = self.ep_waiters.get(ep)
+                    if q:
+                        f = q.pop(0)
+                        if not f.done():
+                            f.set_result((code, data))
+                    else:
+                        # EP0 IN responses arrive with ep=0x00 in vusb.c
+                        if ep == 0 and 0x80 in self.ep_waiters and self.ep_waiters[0x80]:
+                            f = self.ep_waiters[0x80].pop(0)
+                            if not f.done():
+                                f.set_result((code, data))
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:
+            log(f"vusb rx loop ended: {e}")
+            self.connected = False
+            self._fail_all_waiters(ConnectionResetError("vusb closed"))
+
+    def _fail_all_waiters(self, exc):
+        for q in list(self.ep_waiters.values()):
+            while q:
+                f = q.pop(0)
+                if not f.done():
+                    f.set_exception(exc)
+        while self.reset_waiters:
+            f = self.reset_waiters.pop(0)
+            if not f.done():
+                f.set_exception(exc)
+        for q in list(self.abort_waiters.values()):
+            while q:
+                f = q.pop(0)
+                if not f.done():
+                    f.set_exception(exc)
+
+    async def bus_reset(self, timeout=5.0):
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self.reset_waiters.append(fut)
+        await self.send_raw(0, MSG_RESET, b"")
+        return await asyncio.wait_for(fut, timeout=timeout)
+
+    async def abort_ep(self, ep, timeout=2.0):
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self.abort_waiters.setdefault(ep, []).append(fut)
+        await self.send_raw(ep, MSG_ABORT, b"")
+        if timeout is None:
+            return await fut
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            return False
+
+    async def xfer(self, ep, payload=b"", timeout=10.0):
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        # Note: vusb.c reports EP0 IN replies with ep=0
+        wait_ep = 0 if ep == 0x80 else ep
+        self.ep_waiters.setdefault(wait_ep, []).append(fut)
+        await self.send_raw(ep, MSG_DATA, payload)
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            q = self.ep_waiters.get(wait_ep, [])
+            if fut in q:
+                q.remove(fut)
+            raise
+
+    async def control_transfer(self, bmReq, bReq, wVal, wIdx, data_or_len, timeout=5.0):
+        is_in = bool(bmReq & 0x80)
+        if is_in:
+            wLen = int(data_or_len)
+            setup = struct.pack("<BBHHH", bmReq, bReq, wVal, wIdx, wLen)
+            async with self.lock:
+                code, data = await self.xfer(0x00, setup, timeout=timeout)
+                if code == CODE_STALL:
+                    return -9, b""
+                if code == CODE_DATA and len(data) == 0 and wLen > 0:
+                    # Some stages expect explicit EP0 IN follow-up; check if already returned
+                    return 0, data
+                return (0 if code == CODE_DATA else -1), data
+        else:
+            out_data = bytes(data_or_len)
+            wLen = len(out_data)
+            setup = struct.pack("<BBHHH", bmReq, bReq, wVal, wIdx, wLen)
+            async with self.lock:
+                code, _ = await self.xfer(0x00, setup + out_data, timeout=timeout)
+                if code == CODE_STALL:
+                    return -9, b""
+                return (0 if code == CODE_DATA else -1), b""
+
+    async def bulk_out(self, ep, data, split_512=True, timeout=30.0):
+        ep &= 0x7F
+        if split_512 and len(data) > 512:
+            WIN = 48
+            loop = asyncio.get_running_loop()
+            inflight = collections.deque()
+            off = 0
+            n = len(data)
+            try:
+                while off < n or inflight:
+                    wrote = False
+                    while off < n and len(inflight) < WIN:
+                        chunk = data[off:off+512]
+                        off += len(chunk)
+                        fut = loop.create_future()
+                        self.ep_waiters.setdefault(ep, []).append(fut)
+                        self.writer.write(struct.pack("<IBB", len(chunk), ep, MSG_DATA) + chunk)
+                        inflight.append(fut)
+                        wrote = True
+                    if wrote:
+                        await self.writer.drain()
+                    if inflight:
+                        fut = inflight.popleft()
+                        code, _ = await asyncio.wait_for(fut, timeout=timeout)
+                        if code != CODE_DATA:
+                            return -1
+                return n
+            except Exception:
+                q = self.ep_waiters.get(ep, [])
+                for f in inflight:
+                    if f in q:
+                        q.remove(f)
+                raise
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                rem = max(0.5, deadline - time.monotonic())
+                code, _ = await self.xfer(ep, data, timeout=rem)
+                if code == CODE_DATA:
+                    break
+                if code == CODE_NAK and time.monotonic() < deadline:
+                    await asyncio.sleep(0.001)
+                    continue
+                log(f"bulk_out ep=0x{ep:02x} len={len(data)} failed code={code}")
+                return -1
+            if not split_512 and len(data) > 0 and (len(data) % USB_MPS) == 0:
+                # AppleUSBDeviceMux requires ZLP when transfer is an exact multiple of 512!
+                while True:
+                    rem = max(0.5, deadline - time.monotonic())
+                    code, _ = await self.xfer(ep, b"", timeout=rem)
+                    if code == CODE_DATA:
+                        break
+                    if code == CODE_NAK and time.monotonic() < deadline:
+                        await asyncio.sleep(0.001)
+                        continue
+                    log(f"bulk_out ZLP ep=0x{ep:02x} failed code={code}")
+                    return -1
+            return len(data)
+
+    async def bulk_in(self, ep, timeout=1.0):
+        ep |= 0x80
+        code, data = await self.xfer(ep, b"", timeout=timeout)
+        return code, data
+
+
+class UsbmuxTcpConn:
+    """Single TCP-over-USB connection inside AppleUSBDeviceMux."""
+    def __init__(self, daemon, sport, dport, reader, writer):
+        self.daemon = daemon
+        self.sport = sport
+        self.dport = dport
+        self.reader = reader
+        self.writer = writer
+        self.tx_seq = 0
+        self.tx_ack = 0
+        self.tx_acked = 0
+        self.tx_win = 131072
+        self.rx_seq = 0
+        self.rx_win = 131072
+        self.connected_fut = asyncio.get_running_loop().create_future()
+        self.win_event = asyncio.Event()
+        self.closed = False
+        self.pump_task = None
+        self.trace_budget = 40
+
+    async def start_pump(self):
+        self.pump_task = asyncio.create_task(self._client_to_dev())
+
+    async def _client_to_dev(self):
+        try:
+            while not self.closed:
+                # Wait for window credit from guest
+                while not self.closed:
+                    in_flight = (self.tx_seq - self.tx_acked) & 0xFFFFFFFF
+                    avail = self.tx_win - in_flight
+                    if avail > 0:
+                        break
+                    self.win_event.clear()
+                    await asyncio.wait_for(self.win_event.wait(), timeout=300.0)
+                if self.closed:
+                    break
+                chunk_max = min(28672, avail)  # stays well under 32 KiB USB MTU!
+                data = await self.reader.read(chunk_max)
+                if not data:
+                    log(f"[TCP client EOF] {self.sport}->{self.dport}")
+                    break
+                if self.trace_budget > 0:
+                    self.trace_budget -= 1
+                    prev = data[:512].decode("latin1", errors="replace").replace("\n", " ") if len(data) <= 1024 else ""
+                    log(f"[TCP OUT] {self.sport}->{self.dport} seq={self.tx_seq} ack={self.tx_ack} len={len(data)} {prev!r}")
+                await self.daemon.send_tcp(self, TH_ACK, data)
+                self.tx_seq = (self.tx_seq + len(data)) & 0xFFFFFFFF
+        except Exception as e:
+            log(f"tcp client_to_dev port {self.sport}->{self.dport} ended: {type(e).__name__}: {e!r}")
+        finally:
+            await self.close(send_rst=True)
+
+    async def on_dev_tcp(self, flags, seq, ack, win, payload):
+        self.tx_acked = ack
+        # Apple usbmux TCP window is scaled by << 8 (usbmuxd device.c:673)
+        self.tx_win = win << 8
+        self.win_event.set()
+
+        if flags & TH_RST:
+            reason = payload.decode("utf-8", errors="replace").strip() if payload else ""
+            log(f"TCP RST on {self.sport}->{self.dport}: {reason!r}")
+            if not self.connected_fut.done():
+                self.connected_fut.set_result(False)
+            await self.close(send_rst=False)
+            return
+
+        if self.trace_budget > 0:
+            self.trace_budget -= 1
+            prev = payload[:512].decode("latin1", errors="replace").replace("\n", " ") if (payload and len(payload) <= 1024) else ""
+            log(f"[TCP IN] {self.sport}->{self.dport} flags=0x{flags:02x} seq={seq} ack={ack} win={win}({win<<8}) len={len(payload)} {prev!r}")
+
+        if not self.connected_fut.done():
+            if flags == (TH_SYN | TH_ACK):
+                self.tx_seq = (self.tx_seq + 1) & 0xFFFFFFFF
+                self.tx_ack = (self.tx_ack + 1) & 0xFFFFFFFF
+                self.rx_seq = seq
+                await self.daemon.send_tcp(self, TH_ACK, b"")
+                log(f"TCP connected {self.sport}->{self.dport} (tx_seq={self.tx_seq} tx_ack={self.tx_ack})")
+                self.connected_fut.set_result(True)
+            else:
+                log(f"TCP connect refused {self.sport}->{self.dport} flags=0x{flags:02x}")
+                self.connected_fut.set_result(False)
+                await self.close(send_rst=False)
+            return
+
+        if flags != TH_ACK:
+            log(f"TCP unexpected flags=0x{flags:02x} on {self.sport}->{self.dport}, closing")
+            await self.close(send_rst=False)
+            return
+
+        if payload:
+            self.rx_seq = seq
+            self.tx_ack = (self.tx_ack + len(payload)) & 0xFFFFFFFF
+            await self.daemon.send_tcp(self, TH_ACK, b"")
+            try:
+                self.writer.write(payload)
+                await self.writer.drain()
+            except Exception as e:
+                log(f"tcp writer error {self.sport}->{self.dport}: {type(e).__name__}: {e!r}")
+                await self.close(send_rst=True)
+                return
+
+    async def close(self, send_rst=True):
+        if self.closed:
+            return
+        self.closed = True
+        log(f"[TCP close] {self.sport}->{self.dport} send_rst={send_rst}")
+        self.win_event.set()
+        if not self.connected_fut.done():
+            self.connected_fut.set_result(False)
+        if send_rst:
+            try:
+                await self.daemon.send_tcp(self, TH_RST, b"")
+            except Exception:
+                pass
+        self.daemon.tcp_conns.pop(self.sport, None)
+        try:
+            self.writer.close()
+        except Exception:
+            pass
+
+
+class VusbMuxDaemon:
+    def __init__(self, vusb_sock, ctrl_sock, usbmuxd_sock):
+        self.vusb = VusbLink(vusb_sock)
+        self.ctrl_sock = ctrl_sock
+        self.usbmuxd_sock = usbmuxd_sock
+
+        self.vid = 0
+        self.pid = 0
+        self.serial = ""
+        self.mode = "none" # none | dfu | recovery | usbmux
+        self.device_id = 0
+        self.buid = str(uuid.uuid4()).upper()
+        self.mux_ep_in = 0x85
+        self.mux_ep_out = 0x04
+        self.mux_cfg = 1
+        self.mux_alt = 0
+        self.mux_iface = 0
+        self.mux_tx_seq = 0
+        self.mux_rx_seq = 0
+        self.mux_version = 2
+        self.mux_trace = 30
+        self.mux_ready = False
+        self.mux_task = None
+        self.mux_lock = asyncio.Lock()
+        self.next_sport = 1024
+        self.tcp_conns = {}
+        self.listeners = [] # list of (writer, is_plist)
+        self.enum_lock = asyncio.Lock()
+
+    async def start(self):
+        self.vusb.on_driver_reset = self.handle_stage_change
+        await self.vusb.connect()
+
+        for p in (self.ctrl_sock, self.usbmuxd_sock):
+            if p and os.path.exists(p):
+                os.unlink(p)
+
+        self.ctrl_server = await asyncio.start_unix_server(self._handle_ctrl_client, path=self.ctrl_sock, limit=262144)
+        os.chmod(self.ctrl_sock, 0o666)
+        self.mux_server = await asyncio.start_unix_server(self._handle_usbmuxd_client, path=self.usbmuxd_sock, limit=262144)
+        os.chmod(self.usbmuxd_sock, 0o666)
+        log(f"listening ctrl={self.ctrl_sock} usbmuxd={self.usbmuxd_sock}")
+
+        # Start initial enumeration loop
+        asyncio.create_task(self.handle_stage_change())
+        await self.vusb.rx_task
+
+    async def handle_stage_change(self):
+        async with self.enum_lock:
+            await self._teardown_usbmux()
+            self.vid = 0
+            self.pid = 0
+            self.serial = ""
+            self.mode = "none"
+
+            for attempt in range(150):
+                if not self.vusb.connected:
+                    return
+                try:
+                    await asyncio.sleep(0.25)
+                    try:
+                        await self.vusb.bus_reset(timeout=3.0)
+                    except Exception:
+                        pass
+                    st, dev_desc = await self.vusb.control_transfer(0x80, 0x06, 0x0100, 0x0000, 18, timeout=3.0)
+                    if st != 0 or len(dev_desc) < 18:
+                        continue
+                    vid, pid = struct.unpack_from("<HH", dev_desc, 8)
+                    i_serial = dev_desc[16]
+                    serial = ""
+                    if i_serial:
+                        st2, sdesc = await self.vusb.control_transfer(0x80, 0x06, 0x0300 | i_serial, 0x0409, 255, timeout=3.0)
+                        if st2 == 0 and len(sdesc) >= 2:
+                            serial = sdesc[2:sdesc[0]].decode("utf-16-le", errors="ignore").rstrip("\x00")
+                    self.vid = vid
+                    self.pid = pid
+                    self.serial = serial
+                    log(f"enumerated USB device {vid:04x}:{pid:04x} serial={serial!r}")
+
+                    if vid == 0x05AC and pid in (0x1227, 0x1281):
+                        self.mode = "dfu" if pid == 0x1227 else "recovery"
+                        # Send SET_CONFIGURATION(1) so DFU/Recovery endpoints are active
+                        await self.vusb.control_transfer(0x00, 0x09, 1, 0, b"", timeout=3.0)
+                        return
+                    elif vid == 0x05AC:
+                        # RestoreOS / Normal iOS mode -> parse configuration descriptors to find AppleUSBDeviceMux
+                        await self._start_usbmux(dev_desc)
+                        return
+                except ConnectionResetError:
+                    await asyncio.sleep(0.3)
+                    continue
+                except Exception as e:
+                    dlog(f"enum attempt {attempt}: {e}")
+                    await asyncio.sleep(0.3)
+
+    async def _teardown_usbmux(self):
+        if self.mux_task and not self.mux_task.done():
+            self.mux_task.cancel()
+            try:
+                await self.mux_task
+            except Exception:
+                pass
+        self.mux_task = None
+        if self.mux_ready:
+            self.mux_ready = False
+            dev_id = self.device_id
+            for c in list(self.tcp_conns.values()):
+                await c.close(send_rst=False)
+            self.tcp_conns.clear()
+            await self._notify_listeners_remove(dev_id)
+
+    async def _start_usbmux(self, dev_desc):
+        num_cfgs = dev_desc[17]
+        chosen_cfg = 1
+        ep_in, ep_out = 0x85, 0x04
+        for cfg_idx in range(num_cfgs):
+            st, c9 = await self.vusb.control_transfer(0x80, 0x06, 0x0200 | cfg_idx, 0, 9, timeout=3.0)
+            if st != 0 or len(c9) < 9:
+                continue
+            total_len = struct.unpack_from("<H", c9, 2)[0]
+            cfg_val = c9[5]
+            st, cfull = await self.vusb.control_transfer(0x80, 0x06, 0x0200 | cfg_idx, 0, total_len, timeout=3.0)
+            if st != 0:
+                continue
+            off = 0
+            in_mux_iface = False
+            found_in = found_out = 0
+            while off + 2 <= len(cfull):
+                dlen, dtype = cfull[off], cfull[off+1]
+                if dlen < 2 or off + dlen > len(cfull):
+                    break
+                if dtype == 4 and dlen >= 9: # Interface
+                    iclass, isub, iproto = cfull[off+5], cfull[off+6], cfull[off+7]
+                    in_mux_iface = (iclass == 0xFF and isub == 0xFE and iproto == 0x02)
+                elif dtype == 5 and dlen >= 7 and in_mux_iface: # Endpoint
+                    eaddr = cfull[off+2]
+                    eattr = cfull[off+3] & 0x03
+                    if eattr == 2: # Bulk
+                        if eaddr & 0x80:
+                            found_in = eaddr
+                        else:
+                            found_out = eaddr
+                off += dlen
+            if found_in and found_out:
+                chosen_cfg = cfg_val
+                ep_in, ep_out = found_in, found_out
+                break
+
+        log(f"RestoreOS usbmux config={chosen_cfg} ep_out=0x{ep_out:02x} ep_in=0x{ep_in:02x}")
+        await self.vusb.control_transfer(0x00, 0x09, chosen_cfg, 0, b"", timeout=5.0)
+        self.mux_cfg = chosen_cfg
+        self.mux_ep_in = ep_in
+        self.mux_ep_out = ep_out
+        # Start at version 0 (8-byte header) for initial MUX_PROTO_VERSION handshake (device.c:847)
+        self.mux_tx_seq = 0
+        self.mux_rx_seq = 0xFFFF
+        self.mux_version = 0
+        self.mux_pktbuf = bytearray()
+        self.mode = "usbmux"
+        self.device_id += 1
+
+        # Send Apple USB Mux version handshake (8-byte header + 12-byte version_header = 20 bytes)
+        ver_payload = struct.pack(">III", 2, 0, 0)
+        await self._send_mux_pkt(MUX_PROTO_VERSION, ver_payload)
+        self.mux_task = asyncio.create_task(self._usbmux_rx_loop())
+
+    async def _send_mux_pkt(self, proto, payload):
+        async with self.mux_lock:
+            if self.mux_version >= 2:
+                if proto == MUX_PROTO_SETUP:
+                    self.mux_tx_seq = 0
+                    self.mux_rx_seq = 0xFFFF
+                total = 16 + len(payload)
+                hdr = struct.pack(">IIIHH", proto, total, MUX_MAGIC,
+                                  self.mux_tx_seq & 0xFFFF, self.mux_rx_seq & 0xFFFF)
+                self.mux_tx_seq = (self.mux_tx_seq + 1) & 0xFFFF
+            else:
+                total = 8 + len(payload)
+                hdr = struct.pack(">II", proto, total)
+            pkt = hdr + payload
+            if len(pkt) > USB_MTU:
+                raise ValueError(f"mux packet {len(pkt)} exceeds 32 KiB USB_MTU!")
+            if self.mux_trace > 0:
+                self.mux_trace -= 1
+                log(f"[MUX OUT] proto={proto} len={total} v={self.mux_version} tx={((self.mux_tx_seq - 1) & 0xFFFF) if self.mux_version >= 2 else 0} rx={self.mux_rx_seq & 0xFFFF}")
+            sent = await self.vusb.bulk_out(self.mux_ep_out, pkt, split_512=False, timeout=30.0)
+            if sent < 0:
+                raise OSError(f"bulk_out failed for mux proto={proto} len={len(pkt)}")
+
+    async def send_tcp(self, conn, flags, payload):
+        win = conn.rx_win >> 8
+        tcph = struct.pack(">HHIIBBHHH",
+                           conn.sport, conn.dport,
+                           conn.tx_seq & 0xFFFFFFFF,
+                           conn.tx_ack & 0xFFFFFFFF,
+                           (5 << 4), flags, win & 0xFFFF, 0, 0)
+        await self._send_mux_pkt(MUX_PROTO_TCP, tcph + payload)
+
+    async def _send_anon_rst(self, sport, dport, ack):
+        tcph = struct.pack(">HHIIBBHHH",
+                           sport, dport, 0, ack & 0xFFFFFFFF,
+                           (5 << 4), TH_RST, 0, 0, 0)
+        await self._send_mux_pkt(MUX_PROTO_TCP, tcph)
+
+    async def _usbmux_rx_loop(self):
+        try:
+            while self.mode == "usbmux" and self.vusb.connected:
+                try:
+                    code, data = await self.vusb.bulk_in(self.mux_ep_in, timeout=None)
+                except asyncio.TimeoutError:
+                    continue
+                if code == CODE_NAK:
+                    await asyncio.sleep(0.005)
+                    continue
+                if code != CODE_DATA or not data:
+                    await asyncio.sleep(0.005)
+                    continue
+
+                self.mux_pktbuf.extend(data)
+                while len(self.mux_pktbuf) >= 8:
+                    proto, length = struct.unpack_from(">II", self.mux_pktbuf, 0)
+                    if length < 8 or length > USB_MTU * 2:
+                        log(f"[MUX IN] invalid length={length} proto={proto} buf={len(self.mux_pktbuf)}, resetting buf")
+                        self.mux_pktbuf.clear()
+                        break
+                    if len(self.mux_pktbuf) < length:
+                        break
+                    pkt = bytes(self.mux_pktbuf[:length])
+                    del self.mux_pktbuf[:length]
+
+                    hdr_size = 8 if self.mux_version < 2 else 16
+                    if self.mux_version >= 2 and len(pkt) >= 16:
+                        _, _, _magic, dev_tx_seq, dev_rx_seq = struct.unpack_from(">IIIHH", pkt, 0)
+                        if self.mux_trace > 0:
+                            self.mux_trace -= 1
+                            log(f"[MUX IN] proto={proto} len={length} magic=0x{_magic:08x} dev_tx={dev_tx_seq} dev_rx={dev_rx_seq}")
+                        # Device's own sequence counter is bytes 12..13 (dev_tx_seq); bytes 14..15 echo our tx_seq
+                        self.mux_rx_seq = dev_tx_seq
+                    payload = pkt[hdr_size:length]
+
+                    if proto == MUX_PROTO_VERSION:
+                        if len(payload) >= 8:
+                            maj, minv = struct.unpack_from(">II", payload, 0)
+                            self.mux_version = maj
+                            if self.mux_version >= 2:
+                                await self._send_mux_pkt(MUX_PROTO_SETUP, b"\x07")
+                            log(f"AppleUSBDeviceMux handshake OK: v{maj}.{minv} (SETUP sent, dev_id={self.device_id})")
+                        if not self.mux_ready:
+                            self.mux_ready = True
+                            await self._notify_listeners_add()
+                    elif proto == MUX_PROTO_CONTROL:
+                        if payload:
+                            msg = payload[1:].decode("utf-8", errors="replace").strip()
+                            log(f"AppleUSBDeviceMux control[{payload[0]}]: {msg}")
+                    elif proto == MUX_PROTO_SETUP:
+                        log(f"mux setup packet len={len(payload)}")
+                    elif proto == MUX_PROTO_TCP and len(payload) >= 20:
+                        dport, sport, seq, ack, off_res, flags, win, _csum, _urp = struct.unpack_from(">HHIIBBHHH", payload, 0)
+                        hlen = ((off_res >> 4) & 0x0F) * 4
+                        tcp_data = payload[hlen:]
+                        conn = self.tcp_conns.get(sport)
+                        if conn:
+                            await conn.on_dev_tcp(flags, seq, ack, win, tcp_data)
+                        elif not (flags & TH_RST):
+                            await self._send_anon_rst(sport, dport, seq)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            log(f"usbmux rx loop ended: {e}")
+
+    # --- ctrl-sock (libirecovery userspace transport) ---
+    async def _handle_ctrl_client(self, reader, writer):
+        try:
+            while True:
+                hdr = await reader.readexactly(4)
+                (total_len,) = struct.unpack("<I", hdr)
+                body = await reader.readexactly(total_len)
+                cmd, ep, flags, val = struct.unpack_from("<BBHI", body, 0)
+                payload = body[8:]
+                status = 0
+                out = b""
+                try:
+                    if cmd == CTRL_CMD_INFO:
+                        if self.mode in ("dfu", "recovery"):
+                            sb = self.serial.encode("utf-8")
+                            out = struct.pack("<HHH", self.vid, self.pid, len(sb)) + sb
+                        else:
+                            status = -1 # no DFU/Recovery device attached right now
+                    elif cmd == CTRL_CMD_CONTROL:
+                        if self.mode not in ("dfu", "recovery") or len(payload) < 8:
+                            status = -1
+                        else:
+                            bmReq, bReq, wVal, wIdx, wLen = struct.unpack_from("<BBHHH", payload, 0)
+                            if bmReq & 0x80:
+                                status, out = await self.vusb.control_transfer(bmReq, bReq, wVal, wIdx, wLen, timeout=max(val/1000.0, 5.0))
+                            else:
+                                status, _ = await self.vusb.control_transfer(bmReq, bReq, wVal, wIdx, payload[8:8+wLen], timeout=max(val/1000.0, 5.0))
+                    elif cmd == CTRL_CMD_BULK_OUT:
+                        if self.mode not in ("dfu", "recovery"):
+                            status = -1
+                        else:
+                            n = await self.vusb.bulk_out(ep, payload, split_512=True, timeout=max(val/1000.0, 30.0))
+                            status = n
+                    elif cmd == CTRL_CMD_BULK_IN:
+                        if self.mode not in ("dfu", "recovery"):
+                            status = -1
+                        else:
+                            code, data = await self.vusb.bulk_in(ep, timeout=max(val/1000.0, 5.0))
+                            if code == CODE_DATA:
+                                status = len(data)
+                                out = data
+                            else:
+                                status = -1
+                    elif cmd == CTRL_CMD_RESET:
+                        if self.mode in ("dfu", "recovery"):
+                            await self.vusb.bus_reset(timeout=5.0)
+                            status = 0
+                        else:
+                            status = -1
+                    elif cmd == CTRL_CMD_ABORT:
+                        await self.vusb.abort_ep(ep)
+                        status = 0
+                except Exception as e:
+                    dlog(f"ctrl cmd {cmd} error: {e}")
+                    status = -1
+                resp = struct.pack("<i", status) + out
+                writer.write(struct.pack("<I", len(resp)) + resp)
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    # --- usbmuxd Unix socket server (standard Apple/libusbmuxd plist + v0 binary protocol) ---
+    def _device_attached_plist(self):
+        return {
+            "MessageType": "Attached",
+            "DeviceID": self.device_id,
+            "Properties": {
+                "ConnectionSpeed": 480000000,
+                "ConnectionType": "USB",
+                "DeviceID": self.device_id,
+                "LocationID": 0x01100000,
+                "ProductID": self.pid,
+                "SerialNumber": self.serial,
+                "USBSerialNumber": self.serial,
+            },
+        }
+
+    def _send_usbmux_plist(self, writer, tag, obj):
+        body = plistlib.dumps(obj, fmt=plistlib.FMT_XML)
+        hdr = struct.pack("<IIII", 16 + len(body), 1, USBMUXD_PLIST, tag)
+        writer.write(hdr + body)
+
+    async def _notify_listeners_add(self):
+        dead = []
+        msg = self._device_attached_plist()
+        for w, is_plist in self.listeners:
+            try:
+                if is_plist:
+                    self._send_usbmux_plist(w, 0, msg)
+                else:
+                    sbytes = self.serial.encode("ascii", errors="ignore")[:256].ljust(256, b"\x00")
+                    body = struct.pack("<IH2x256s2xI", self.device_id, self.pid, sbytes, 0x01100000)
+                    w.write(struct.pack("<IIII", 16 + len(body), 0, USBMUXD_DEVICE_ADD, 0) + body)
+                await w.drain()
+            except Exception:
+                dead.append((w, is_plist))
+        for item in dead:
+            if item in self.listeners:
+                self.listeners.remove(item)
+
+    async def _notify_listeners_remove(self, dev_id):
+        dead = []
+        msg = {"MessageType": "Detached", "DeviceID": dev_id}
+        for w, is_plist in self.listeners:
+            try:
+                if is_plist:
+                    self._send_usbmux_plist(w, 0, msg)
+                else:
+                    body = struct.pack("<I", dev_id)
+                    w.write(struct.pack("<IIII", 16 + len(body), 0, USBMUXD_DEVICE_REMOVE, 0) + body)
+                await w.drain()
+            except Exception:
+                dead.append((w, is_plist))
+        for item in dead:
+            if item in self.listeners:
+                self.listeners.remove(item)
+
+    async def _handle_usbmuxd_client(self, reader, writer):
+        listener_entry = None
+        try:
+            while True:
+                hdr = await reader.readexactly(16)
+                length, version, msg_type, tag = struct.unpack("<IIII", hdr)
+                body = await reader.readexactly(length - 16) if length > 16 else b""
+
+                if msg_type == USBMUXD_PLIST:
+                    req = plistlib.loads(body)
+                    mtype = req.get("MessageType", "")
+                    if mtype == "Listen":
+                        self._send_usbmux_plist(writer, tag, {"MessageType": "Result", "Number": 0})
+                        await writer.drain()
+                        listener_entry = (writer, True)
+                        self.listeners.append(listener_entry)
+                        if self.mux_ready:
+                            self._send_usbmux_plist(writer, 0, self._device_attached_plist())
+                            await writer.drain()
+                    elif mtype == "ListDevices":
+                        devs = [self._device_attached_plist()] if self.mux_ready else []
+                        self._send_usbmux_plist(writer, tag, {"DeviceList": devs})
+                        await writer.drain()
+                    elif mtype == "ReadBUID":
+                        self._send_usbmux_plist(writer, tag, {"BUID": self.buid})
+                        await writer.drain()
+                    elif mtype == "ReadPairRecord":
+                        self._send_usbmux_plist(writer, tag, {"MessageType": "Result", "Number": errno.ENOENT})
+                        await writer.drain()
+                    elif mtype == "Connect":
+                        dev_id = req.get("DeviceID", 0)
+                        port_net = req.get("PortNumber", 0)
+                        dport = socket.ntohs(port_net & 0xFFFF)
+                        if not self.mux_ready or dev_id != self.device_id:
+                            self._send_usbmux_plist(writer, tag, {"MessageType": "Result", "Number": 2})
+                            await writer.drain()
+                            continue
+                        sport = self.next_sport
+                        self.next_sport = 1024 if self.next_sport >= 60000 else self.next_sport + 1
+                        log(f"usbmuxd Connect dev={dev_id} port={dport} (sport={sport})")
+                        conn = UsbmuxTcpConn(self, sport, dport, reader, writer)
+                        self.tcp_conns[sport] = conn
+                        await self.send_tcp(conn, TH_SYN, b"")
+                        try:
+                            ok = await asyncio.wait_for(conn.connected_fut, timeout=15.0)
+                        except asyncio.TimeoutError:
+                            ok = False
+                        if not ok:
+                            await conn.close(send_rst=True)
+                            self._send_usbmux_plist(writer, tag, {"MessageType": "Result", "Number": 3})
+                            await writer.drain()
+                            continue
+                        self._send_usbmux_plist(writer, tag, {"MessageType": "Result", "Number": 0})
+                        await writer.drain()
+                        await conn.start_pump()
+                        await conn.pump_task
+                        return
+                    else:
+                        self._send_usbmux_plist(writer, tag, {"MessageType": "Result", "Number": 0})
+                        await writer.drain()
+                elif msg_type == USBMUXD_LISTEN:
+                    writer.write(struct.pack("<IIIII", 20, 0, USBMUXD_RESULT, tag, 0))
+                    await writer.drain()
+                    listener_entry = (writer, False)
+                    self.listeners.append(listener_entry)
+                    if self.mux_ready:
+                        await self._notify_listeners_add()
+                elif msg_type == USBMUXD_CONNECT and len(body) >= 6:
+                    dev_id, port_net = struct.unpack_from("<IH", body, 0)
+                    dport = socket.ntohs(port_net)
+                    if not self.mux_ready or dev_id != self.device_id:
+                        writer.write(struct.pack("<IIIII", 20, 0, USBMUXD_RESULT, tag, 2))
+                        await writer.drain()
+                        continue
+                    sport = self.next_sport
+                    self.next_sport = 1024 if self.next_sport >= 60000 else self.next_sport + 1
+                    log(f"usbmuxd Connect dev={dev_id} port={dport} (sport={sport})")
+                    conn = UsbmuxTcpConn(self, sport, dport, reader, writer)
+                    self.tcp_conns[sport] = conn
+                    await self.send_tcp(conn, TH_SYN, b"")
+                    try:
+                        ok = await asyncio.wait_for(conn.connected_fut, timeout=15.0)
+                    except asyncio.TimeoutError:
+                        ok = False
+                    if not ok:
+                        await conn.close(send_rst=True)
+                        writer.write(struct.pack("<IIIII", 20, 0, USBMUXD_RESULT, tag, 3))
+                        await writer.drain()
+                        continue
+                    writer.write(struct.pack("<IIIII", 20, 0, USBMUXD_RESULT, tag, 0))
+                    await writer.drain()
+                    await conn.start_pump()
+                    await conn.pump_task
+                    return
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            if listener_entry and listener_entry in self.listeners:
+                self.listeners.remove(listener_entry)
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--vusb-sock", required=True)
+    ap.add_argument("--ctrl-sock", required=True)
+    ap.add_argument("--usbmuxd-sock", required=True)
+    args = ap.parse_args()
+    async def _run():
+        d = VusbMuxDaemon(args.vusb_sock, args.ctrl_sock, args.usbmuxd_sock)
+        await d.start()
+    asyncio.run(_run())
+
+if __name__ == "__main__":
+    main()

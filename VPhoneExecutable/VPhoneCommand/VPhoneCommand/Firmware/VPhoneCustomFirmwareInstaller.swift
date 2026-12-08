@@ -1266,7 +1266,12 @@ struct VPhoneCustomFirmwareInstaller {
     /// fraction of that. 10 GiB still stops it on a volume that is close to
     /// full.
     static func requiredFreeSpaceGiB(for mode: Mode) -> Int64 {
-        switch mode {
+        if let raw = ProcessInfo.processInfo.environment["VPHONE_CFW_MIN_FREE_GIB"],
+           let minGiB = Int64(raw), minGiB > 0
+        {
+            return minGiB
+        }
+        return switch mode {
         case .full: 50
         case .environmentOnly, .kernelUpdate: 10
         }

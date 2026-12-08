@@ -128,7 +128,7 @@ public struct VPhoneProcessHolder: Equatable, Sendable, CustomStringConvertible 
         guard let executablePath, !executablePath.isEmpty else { return .other }
         let components = (executablePath as NSString).pathComponents
         switch components.last {
-        case "vphone-vm":
+        case "vphone-vm", "qemu-system-aarch64":
             return .virtualMachine
         case virtualizationServiceName where components.contains("Virtualization.framework"):
             return .virtualizationService

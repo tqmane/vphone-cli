@@ -83,6 +83,10 @@ public struct VPhoneGuestLaunchPlanner: Sendable {
         }
         guestExecutable = vm
 
+        if Self.isQEMUBackend(near: vm) {
+            return
+        }
+
         // `swift test -c release` can replace a signed release binary with
         // its linker-signed, unentitled build. That binary answers --help, but
         // PV=3 isSupported is false when the VM is created.
@@ -115,6 +119,11 @@ public struct VPhoneGuestLaunchPlanner: Sendable {
     public func run(_ arguments: [String], cwd: URL? = nil) throws -> Int32 {
         let (exe, args) = plan(arguments)
         return try VPhoneProcessRunner.runForeground(exe, args, cwd: cwd)
+    }
+
+    public static func isQEMUBackend(near vm: URL = VPhoneResources.siblingExecutable("vphone-vm")) -> Bool {
+        let marker = vm.deletingLastPathComponent().appendingPathComponent("vphone-vm.qemu")
+        return FileManager.default.fileExists(atPath: marker.path)
     }
 
     // MARK: - Probe

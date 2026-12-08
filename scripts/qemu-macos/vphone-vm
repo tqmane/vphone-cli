@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+"""QEMU vresearch101 + reims-vgpu (Metal) backend implementing vphone-vm CLI."""
+import argparse
+import base64
+import datetime
+import hashlib
+import http.client
+import json
+import os
+import plistlib
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+RUNTIME_BIN = os.path.dirname(os.path.realpath(__file__))
+QEMU_BIN = os.path.join(RUNTIME_BIN, "qemu-system-aarch64")
+VUSB_MUXD = os.path.join(RUNTIME_BIN, "vusb-muxd")
+WINDOW_HELPER = os.path.join(RUNTIME_BIN, "vphone-window.py")
+UDID_CPID = 0x0000FE01
+
+def log(msg):
+    sys.stderr.write(f"[vphone-vm/qemu] {msg}\n")
+    sys.stderr.flush()
+
+def extract_ecid(vm_dir, cfg, cfg_path=None):
+    mi = cfg.get("machineIdentifier")
+    if isinstance(mi, (bytes, bytearray)) and len(mi) > 0:
+        try:
+            d = plistlib.loads(mi)
+            if isinstance(d, dict) and "ECID" in d:
+                return int(d["ECID"])
+        except Exception:
+            pass
+    ecid_file = os.path.join(vm_dir, "ecid")
+    if os.path.exists(ecid_file):
+        raw = open(ecid_file).read().strip()
+        if raw:
+            return int(raw, 16) if raw.lower().startswith("0x") else int(raw, 16)
+    # First boot with empty machineIdentifier: generate a persistent non-zero ECID
+    ecid = secrets.randbits(64) | 0x1000000000000001
+    try:
+        tmp_ecid = ecid_file + ".tmp"
+        with open(tmp_ecid, "w", encoding="utf-8") as ef:
+            ef.write(f"{ecid:016X}\n")
+        os.replace(tmp_ecid, ecid_file)
+    except Exception as e:
+        log(f"warning: failed to persist {ecid_file}: {e}")
+    if cfg_path:
+        try:
+            cfg["machineIdentifier"] = plistlib.dumps({"ECID": ecid}, fmt=plistlib.FMT_BINARY)
+            tmp_cfg = cfg_path + ".tmp"
+            with open(tmp_cfg, "wb") as cf:
+                plistlib.dump(cfg, cf, fmt=plistlib.FMT_XML)
+            os.replace(tmp_cfg, cfg_path)
+        except Exception as e:
+            log(f"warning: failed to update machineIdentifier in {cfg_path}: {e}")
+    return ecid
+
+def write_udid_prediction(vm_dir, ecid):
+    cpid_hex = f"{UDID_CPID:08X}"
+    ecid_hex = f"{ecid:016X}"
+    udid = f"{cpid_hex}-{ecid_hex}"
+    path = os.path.join(vm_dir, "udid-prediction.txt")
+    content = (
+        f"UDID={udid}\n"
+        f"CPID=0x{cpid_hex}\n"
+        f"ECID=0x{ecid_hex}\n"
+        f"MACHINE_IDENTIFIER=config.plist\n"
+    )
+    with open(path, "w") as f:
+        f.write(content)
+    print(f"[vphone] ECID: {ecid_hex}", flush=True)
+    print(f"[vphone] Predicted UDID: {udid}", flush=True)
+    print(f"[vphone] Wrote UDID prediction: {path}", flush=True)
+    return udid
+
+def vsock_http_request(vsock_path, method, path, body=None, timeout=15.0):
+    """Send an HTTP/1.1 request to vphoned on vsock port 1339 via virtio-vsock-uds-pci."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(vsock_path)
+        s.sendall(b"CONNECT 1339\n")
+        ok_line = b""
+        while not ok_line.endswith(b"\n"):
+            ch = s.recv(1)
+            if not ch:
+                raise ConnectionError("vsock closed during CONNECT")
+            ok_line += ch
+        if not ok_line.startswith(b"OK "):
+            raise ConnectionError(f"vsock handshake refused: {ok_line!r}")
+
+        req_lines = [
+            f"{method} {path} HTTP/1.1",
+            "Host: localhost",
+            "Connection: close",
+        ]
+        body_bytes = b""
+        if body is not None:
+            body_bytes = body if isinstance(body, (bytes, bytearray)) else body.encode("utf-8")
+            req_lines.append("Content-Type: application/json")
+            req_lines.append(f"Content-Length: {len(body_bytes)}")
+        req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + body_bytes
+        s.sendall(req)
+
+        resp = bytearray()
+        sep = -1
+        content_length = None
+        while True:
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            resp.extend(chunk)
+            if sep < 0:
+                sep = resp.find(b"\r\n\r\n")
+                if sep >= 0:
+                    for line in resp[:sep].decode("latin1").splitlines()[1:]:
+                        if line.lower().startswith("content-length:"):
+                            try:
+                                content_length = int(line.split(":", 1)[1].strip())
+                            except ValueError:
+                                content_length = None
+            if sep >= 0 and content_length is not None and len(resp) >= sep + 4 + content_length:
+                break
+        if sep < 0:
+            raise ConnectionError("malformed HTTP response from vphoned")
+        header_text = resp[:sep].decode("latin1")
+        status_line = header_text.splitlines()[0]
+        parts = status_line.split(" ", 2)
+        status_code = int(parts[1]) if len(parts) >= 2 else 500
+        body_out = (
+            bytes(resp[sep+4:sep+4+content_length])
+            if content_length is not None
+            else bytes(resp[sep+4:])
+        )
+        return status_code, body_out
+    finally:
+        s.close()
+
+def _vsock_connect(vsock_path, timeout=30.0):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(vsock_path)
+    s.sendall(b"CONNECT 1339\n")
+    ok_line = b""
+    while not ok_line.endswith(b"\n"):
+        ch = s.recv(1)
+        if not ch:
+            s.close()
+            raise ConnectionError("vsock closed during CONNECT")
+        ok_line += ch
+    if not ok_line.startswith(b"OK "):
+        s.close()
+        raise ConnectionError(f"vsock handshake refused: {ok_line!r}")
+    return s
+
+def vsock_stream_push(vsock_path, local_path, guest_path, timeout=300.0):
+    if not os.path.isfile(local_path):
+        raise FileNotFoundError(f"local file not found: {local_path}")
+    if guest_path.endswith("/"):
+        guest_path = guest_path + os.path.basename(local_path)
+    size = os.path.getsize(local_path)
+    q = urllib.parse.urlencode({"path": guest_path})
+    s = _vsock_connect(vsock_path, timeout=timeout)
+    try:
+        hdr = (
+            f"PUT /v1/files/content?{q} HTTP/1.1\r\n"
+            f"Host: vphoned\r\n"
+            f"Content-Type: application/octet-stream\r\n"
+            f"Content-Length: {size}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        s.sendall(hdr)
+        with open(local_path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                s.sendall(chunk)
+        resp = bytearray()
+        while True:
+            ch = s.recv(65536)
+            if not ch:
+                break
+            resp.extend(ch)
+        sep = resp.find(b"\r\n\r\n")
+        if sep < 0:
+            raise ConnectionError("malformed HTTP response on push")
+        status_line = resp[:sep].decode("latin1").splitlines()[0]
+        parts = status_line.split(" ", 2)
+        code = int(parts[1]) if len(parts) >= 2 else 500
+        body = resp[sep + 4:].decode("utf-8", "replace")
+        if code not in (200, 201):
+            raise RuntimeError(f"push HTTP {code}: {body[:200]}")
+        return {"path": guest_path, "size": size}
+    finally:
+        s.close()
+
+def vsock_stream_pull(vsock_path, guest_path, local_path, timeout=300.0):
+    if os.path.isdir(local_path) or local_path.endswith("/"):
+        os.makedirs(local_path, exist_ok=True)
+        local_path = os.path.join(local_path, os.path.basename(guest_path.rstrip("/")))
+    parent = os.path.dirname(os.path.abspath(local_path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = local_path + f".vphone-tmp-{os.getpid()}-{secrets.token_hex(4)}"
+    q = urllib.parse.urlencode({"path": guest_path})
+    s = _vsock_connect(vsock_path, timeout=timeout)
+    try:
+        hdr = (
+            f"GET /v1/files/content?{q} HTTP/1.1\r\n"
+            f"Host: vphoned\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        s.sendall(hdr)
+        buf = bytearray()
+        sep = -1
+        while sep < 0:
+            ch = s.recv(65536)
+            if not ch:
+                break
+            buf.extend(ch)
+            sep = buf.find(b"\r\n\r\n")
+        if sep < 0:
+            raise ConnectionError("malformed HTTP response on pull")
+        header_text = buf[:sep].decode("latin1")
+        status_line = header_text.splitlines()[0]
+        parts = status_line.split(" ", 2)
+        code = int(parts[1]) if len(parts) >= 2 else 500
+        content_length = None
+        for line in header_text.splitlines()[1:]:
+            if line.lower().startswith("content-length:"):
+                try:
+                    content_length = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+        initial = bytes(buf[sep + 4:])
+        if code != 200:
+            raise RuntimeError(f"pull HTTP {code}: {initial.decode('utf-8', 'replace')[:200]}")
+        written = 0
+        with open(tmp_path, "wb") as f:
+            if initial:
+                if content_length is not None:
+                    initial = initial[:content_length]
+                f.write(initial)
+                written += len(initial)
+            while content_length is None or written < content_length:
+                ch = s.recv(65536)
+                if not ch:
+                    break
+                if content_length is not None and written + len(ch) > content_length:
+                    ch = ch[:content_length - written]
+                f.write(ch)
+                written += len(ch)
+        os.replace(tmp_path, local_path)
+        return {"path": guest_path, "local": local_path, "size": written}
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except Exception:
+            pass
+        raise
+    finally:
+        s.close()
+
+def qmp_command(qmp_path, execute, arguments=None, timeout=10.0):
+    if not qmp_path or not os.path.exists(qmp_path):
+        raise ConnectionError("QMP socket not available")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(qmp_path)
+        def recv_line():
+            b = bytearray()
+            while b"\n" not in b:
+                ch = s.recv(4096)
+                if not ch:
+                    break
+                b.extend(ch)
+            return b.decode("utf-8", "replace").strip()
+        _greeting = recv_line()
+        s.sendall(b'{"execute":"qmp_capabilities"}\n')
+        _cap = recv_line()
+        cmd = {"execute": execute}
+        if arguments is not None:
+            cmd["arguments"] = arguments
+        s.sendall((json.dumps(cmd) + "\n").encode("utf-8"))
+        # Skip async events until return/error
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            line = recv_line()
+            if not line:
+                break
+            obj = json.loads(line)
+            if "return" in obj or "error" in obj:
+                if "error" in obj:
+                    raise RuntimeError(str(obj["error"]))
+                return obj["return"]
+        raise TimeoutError(f"QMP {execute} timed out")
+    finally:
+        s.close()
+
+class ControlSocketServer:
+    """Serves <vm-dir>/vphone.sock JSON-line protocol expected by vphone-cli & Launchpad."""
+    def __init__(self, sock_path, vsock_path, stop_cb, qmp_path=None, vm_name="vphone", display_size=(1179, 2556)):
+        self.sock_path = sock_path
+        self.vsock_path = vsock_path
+        self.stop_cb = stop_cb
+        self.qmp_path = qmp_path
+        self.vm_name = vm_name
+        self.display_size = display_size
+        self.net_link_up = True
+        self.paused = False
+        self.running = True
+        self.srv = None
+
+    def start(self):
+        if os.path.exists(self.sock_path):
+            os.unlink(self.sock_path)
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(self.sock_path)
+        os.chmod(self.sock_path, 0o666)
+        self.srv.listen(32)
+        self.srv.settimeout(1.0)
+        t = threading.Thread(target=self._loop, daemon=True)
+        t.start()
+
+    def stop(self):
+        self.running = False
+        if self.srv:
+            try:
+                self.srv.close()
+            except Exception:
+                pass
+        if os.path.exists(self.sock_path):
+            try:
+                os.unlink(self.sock_path)
+            except Exception:
+                pass
+
+    def _loop(self):
+        while self.running:
+            try:
+                conn, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+
+    def _handle_conn(self, conn):
+        try:
+            conn.settimeout(200.0)
+            buf = bytearray()
+            while b"\n" not in buf:
+                d = conn.recv(65536)
+                if not d:
+                    return
+                buf.extend(d)
+            line = bytes(buf[:buf.index(b"\n")])
+            req = json.loads(line.decode("utf-8"))
+            reply = self._dispatch(req)
+            conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+        except Exception as e:
+            try:
+                conn.sendall((json.dumps({"ok": False, "error": str(e)}) + "\n").encode("utf-8"))
+            except Exception:
+                pass
+        finally:
+            conn.close()
+
+    def _call_rpc(self, method, params=None, timeout=180.0):
+        if not self.vsock_path or not os.path.exists(self.vsock_path):
+            return {"ok": False, "error": "guest not connected"}
+        payload = json.dumps({"method": method, "params": params or {}})
+        code, body = vsock_http_request(self.vsock_path, "POST", "/v1/rpc", body=payload, timeout=timeout)
+        data = json.loads(body.decode("utf-8")) if body else {}
+        if code == 200 and "error" not in data and data.get("ok", True):
+            return {"ok": True, "result": data.get("result", data)}
+        err_obj = data.get("error")
+        if isinstance(err_obj, dict):
+            err_msg = err_obj.get("message") or str(err_obj)
+            guest_err = err_obj
+        else:
+            err_msg = str(err_obj) if err_obj else f"HTTP {code}"
+            guest_err = data
+        return {"ok": False, "error": err_msg, "guest_error": guest_err}
+
+    def _px_to_pt(self, x, y):
+        w, h = self.display_size
+        scale = 3.0 if w >= 1000 else 2.0
+        pt_w, pt_h = w / scale, h / scale
+        if x > pt_w * 1.15 or y > pt_h * 1.15:
+            return round(x / scale, 2), round(y / scale, 2)
+        return x, y
+
+    def _dispatch(self, req):
+        t = req.get("t", "")
+        if t == "ping":
+            if not self.vsock_path or not os.path.exists(self.vsock_path):
+                return {"ok": False, "error": "guest not connected"}
+            try:
+                code, _ = vsock_http_request(self.vsock_path, "GET", "/v1/health", timeout=25.0)
+                if code == 200:
+                    return {"ok": True}
+                return {"ok": False, "error": f"vphoned health HTTP {code}"}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        elif t == "rpc":
+            try:
+                return self._call_rpc(req.get("method", ""), req.get("params", {}), timeout=180.0)
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        elif t == "stop":
+            threading.Thread(target=self.stop_cb, daemon=True).start()
+            return {"ok": True}
+        elif t in ("pause", "resume"):
+            want_pause = (t == "pause")
+            try:
+                if self.qmp_path and os.path.exists(self.qmp_path):
+                    qmp_command(self.qmp_path, "stop" if want_pause else "cont")
+                self.paused = want_pause
+                return {"ok": True, "result": {"paused": self.paused}}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        elif t == "network":
+            link = req.get("link")
+            if link is not None:
+                up = str(link).lower() in ("up", "true", "1", "on")
+                try:
+                    qmp_command(self.qmp_path, "set_link", {"name": "net0", "up": up})
+                    self.net_link_up = up
+                except Exception as e:
+                    return {"ok": False, "error": str(e)}
+            return {"ok": True, "result": {"link": "up" if self.net_link_up else "down"}}
+        elif t == "push":
+            if not self.vsock_path or not os.path.exists(self.vsock_path):
+                return {"ok": False, "error": "guest not connected"}
+            try:
+                res = vsock_stream_push(self.vsock_path, req["local"], req["path"])
+                mode = req.get("mode")
+                if mode:
+                    self._call_rpc("files.chmod", {"path": res["path"], "mode": str(mode)}, timeout=20.0)
+                return {"ok": True, "result": res}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        elif t == "pull":
+            if not self.vsock_path or not os.path.exists(self.vsock_path):
+                return {"ok": False, "error": "guest not connected"}
+            try:
+                res = vsock_stream_pull(self.vsock_path, req["path"], req["local"])
+                return {"ok": True, "result": res}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        elif t == "screenshot":
+            try:
+                ss = self._call_rpc("screen.screenshot", {}, timeout=45.0)
+                if not ss.get("ok"):
+                    return ss
+                res = ss.get("result") or {}
+                b64 = res.get("data") or res.get("image") or ""
+                if not b64:
+                    return {"ok": False, "error": "empty screenshot data from vphoned"}
+                raw = base64.b64decode(b64)
+                out_path = req.get("path")
+                if not out_path:
+                    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+                    ext = "jpg" if raw[:3] == b"\xff\xd8\xff" else "png"
+                    out_path = os.path.expanduser(f"~/Desktop/vphone-{self.vm_name}-{ts}.{ext}")
+                os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(raw)
+                return {"ok": True, "result": {"path": out_path, "bytes": len(raw)}}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        elif t == "tap":
+            try:
+                x, y = self._px_to_pt(float(req["x"]), float(req["y"]))
+                return self._call_rpc("input.tap", {"x": x, "y": y}, timeout=20.0)
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        elif t == "swipe":
+            try:
+                x1, y1 = self._px_to_pt(float(req["x1"]), float(req["y1"]))
+                x2, y2 = self._px_to_pt(float(req["x2"]), float(req["y2"]))
+                sec = float(req.get("ms", 300)) / 1000.0
+                return self._call_rpc("input.swipe", {"from": [x1, y1], "to": [x2, y2], "seconds": sec}, timeout=25.0)
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        elif t == "key":
+            try:
+                name = str(req.get("name", ""))
+                btn_map = {"home": "home", "power": "power", "lock": "power", "volup": "volume_up", "voldown": "volume_down"}
+                if name.lower() in btn_map:
+                    return self._call_rpc("input.button", {"name": btn_map[name.lower()]}, timeout=20.0)
+                return self._call_rpc("input.key", {"name": name}, timeout=20.0)
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        elif t == "type":
+            try:
+                return self._call_rpc("clipboard.set", {"text": str(req.get("text", ""))}, timeout=20.0)
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"unsupported control command on QEMU backend: {t}"}
+
+def _start_post_boot_helper(vsock_path, unlock_at_startup=False):
+    """Once vphoned comes up, apply TCG FrontBoard watchdog scale (prevents 0x8BADF00D wallpaper/widget kills) and optional unlock."""
+    def worker():
+        deadline = time.monotonic() + 360.0
+        while time.monotonic() < deadline:
+            if os.path.exists(vsock_path):
+                try:
+                    code, _ = vsock_http_request(vsock_path, "GET", "/v1/health", timeout=10.0)
+                    if code == 200:
+                        break
+                except Exception:
+                    pass
+            time.sleep(3.0)
+        else:
+            return
+        # Apply standard NSUserDefaults FrontBoard watchdog scale for TCG (non-invasive, 60s instead of 10s)
+        for domain in ("com.apple.SpringBoard", "com.apple.springboard", "com.apple.frontboard"):
+            for key in ("FBLaunchWatchdogScale", "FBLaunchWatchdogFirstPartyScale", "FBLaunchWatchdogResumeScale", "FBLaunchWatchdogScaleOverride"):
+                try:
+                    payload = json.dumps({"method": "settings.set", "params": {"domain": domain, "key": key, "value": 6.0}})
+                    vsock_http_request(vsock_path, "POST", "/v1/rpc", body=payload, timeout=15.0)
+                except Exception:
+                    pass
+        if unlock_at_startup:
+            time.sleep(8.0)
+            try:
+                payload = json.dumps({"method": "screen.unlock", "params": {"timeout_ms": 20000}})
+                vsock_http_request(vsock_path, "POST", "/v1/rpc", body=payload, timeout=30.0)
+            except Exception:
+                pass
+    threading.Thread(target=worker, daemon=True).start()
+
+def main():
+    # Fast path for backend capability probe
+    if "--backend" in sys.argv:
+        print("qemu")
+        sys.exit(0)
+
+    ap = argparse.ArgumentParser(prog="vphone-vm", add_help=True)
+    ap.add_argument("-c", "--config", required=True)
+    ap.add_argument("-d", "--dfu", action="store_true")
+    ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--api-listen", default=None)
+    ap.add_argument("--kernel-debug-port", type=int, default=None)
+    ap.add_argument("--vphoned-bin", default=".vphoned.signed")
+    ap.add_argument("--install-ipa", default=None)
+    args, unknown = ap.parse_known_args()
+
+    cfg_path = os.path.abspath(args.config)
+    vm_dir = os.path.dirname(cfg_path)
+    with open(cfg_path, "rb") as f:
+        cfg = plistlib.load(f)
+
+    ecid = extract_ecid(vm_dir, cfg, cfg_path)
+    write_udid_prediction(vm_dir, ecid)
+
+    rom_imgs = cfg.get("romImages") or {}
+    rom_name = rom_imgs.get("avpBooter") or "OpenAVB.bin"
+    seprom_name = rom_imgs.get("avpSEPBooter") or "OpenSEP.bin"
+    rom_path = os.path.join(vm_dir, rom_name)
+    seprom_path = os.path.join(vm_dir, seprom_name)
+    if not os.path.exists(rom_path):
+        # Fallback to bundle OpenAVB/OpenSEP next to vphone-vm if not copied yet
+        bundle_res = os.path.abspath(os.path.join(RUNTIME_BIN, "..", "Resources"))
+        for alt in (os.path.join(bundle_res, "OpenAVB", rom_name),
+                    os.path.join(vm_dir, "AVPBooter.vresearch1.bin")):
+            if os.path.exists(alt):
+                rom_path = alt
+                break
+    if not os.path.exists(seprom_path):
+        bundle_res = os.path.abspath(os.path.join(RUNTIME_BIN, "..", "Resources"))
+        for alt in (os.path.join(bundle_res, "OpenSEP", seprom_name),
+                    os.path.join(vm_dir, "AVPSEPBooter.vresearch1.bin")):
+            if os.path.exists(alt):
+                seprom_path = alt
+                break
+
+    disk_name = cfg.get("diskImage") or "Disk.img"
+    nvram_name = cfg.get("nvramStorage") or "nvram.bin"
+    sep_name = cfg.get("sepStorage") or "SEPStorage"
+    disk_path = os.path.join(vm_dir, disk_name)
+    nvram_path = os.path.join(vm_dir, nvram_name)
+    sep_path = os.path.join(vm_dir, sep_name)
+
+    # Ensure sparse backing files exist if not created yet
+    if not os.path.exists(nvram_path):
+        with open(nvram_path, "wb") as f:
+            f.truncate(33570816)
+    if not os.path.exists(sep_path):
+        with open(sep_path, "wb") as f:
+            f.truncate(512 * 1024)
+
+    host_cpus = os.cpu_count() or 6
+    req_cpus = int(cfg.get("cpuCount") or min(host_cpus, 6))
+    smp = int(os.environ.get("VPHONE_SMP") or max(2, min(req_cpus, host_cpus)))
+    mem_bytes = int(cfg.get("memorySize") or (4 * 1024**3))
+    mem_override = os.environ.get("VPHONE_MEM")
+    if mem_override:
+        mem_str = mem_override
+    else:
+        try:
+            host_ram_bytes = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"]).decode().strip())
+            host_cap_mb = max(4096, (host_ram_bytes // (1024 * 1024)) // 2)
+        except Exception:
+            host_cap_mb = 4096
+        mem_mb = max(2048, min(mem_bytes // (1024 * 1024), host_cap_mb))
+        mem_str = f"{mem_mb}M"
+
+    tb_size = os.environ.get("TB_SIZE", "2048")
+    disk_cache = os.environ.get("VPHONE_DISK_CACHE", "unsafe")
+    machine = f"vresearch101,ecid=0x{ecid:x},sep-rom={seprom_path}"
+    serial_file = os.path.join(vm_dir, "serial")
+    if os.path.exists(serial_file):
+        sval = open(serial_file).read().strip()
+        if sval:
+            machine += f",serial={sval}"
+
+    qemu_args = [
+        QEMU_BIN,
+        "-accel", f"tcg,tb-size={tb_size}",
+        "-smp", f"{smp},maxcpus={smp + 1}",
+        "-m", mem_str,
+        "-bios", rom_path,
+        "-drive", f"file={nvram_path},if=pflash,format=raw,offset=16384,file.locking=off,cache={disk_cache}",
+        "-drive", f"file={disk_path},if=pflash,format=raw,file.locking=off,cache={disk_cache}",
+        "-drive", f"file={disk_path},if=none,id=root-pci,format=raw,file.locking=off,cache={disk_cache}",
+        "-drive", f"file={nvram_path},if=none,id=aux-pci,format=raw,offset=16384,file.locking=off,cache={disk_cache}",
+        "-drive", f"file={sep_path},if=none,id=sep-storage,format=raw,file.locking=off,cache={disk_cache}",
+        "-serial", "stdio",
+        "-display", "none",
+        "-netdev", "user,id=net0",
+        "-device", "virtio-net-pci,netdev=net0,romfile=",
+    ]
+
+    env = os.environ.copy()
+    env.setdefault("VPHONE_TARGET_PAGE_BITS", "14")
+    env.setdefault("VPHONE_TLB_RANGE_PAGES", "1")
+    env.setdefault("VPHONE_XPAGE_LINKS", "1")
+    env.setdefault("VPHONE_RET_PREFETCH", "2")
+    env.setdefault("QEMU_TLB_UNSYNCED", "2")
+    env.setdefault("VPHONE_XHCI_NONREMOVABLE", "0x1fe")
+
+    sock_dir = f"/tmp/vp-{hashlib.sha256(vm_dir.encode('utf-8')).hexdigest()[:12]}"
+    os.makedirs(sock_dir, mode=0o777, exist_ok=True)
+    try:
+        os.chmod(sock_dir, 0o777)
+    except Exception:
+        pass
+    vsock_path = os.path.join(sock_dir, "vsock.sock")
+    vusb_path = os.path.join(sock_dir, "vusb.sock")
+    qmp_path = os.path.join(sock_dir, "qmp.sock")
+    shm_dir = "/private/tmp/vphone-shm"
+    ram_path = os.path.join(sock_dir, "ram.bin")
+    if os.path.ismount(shm_dir) and os.access(shm_dir, os.W_OK):
+        cand = os.path.join(
+            shm_dir,
+            f"ram-{hashlib.sha256(vm_dir.encode('utf-8')).hexdigest()[:12]}.bin",
+        )
+        try:
+            os.unlink(cand)
+        except FileNotFoundError:
+            pass
+        # Parse target guest RAM bytes from mem_str (e.g. "4096M" or "4G")
+        try:
+            ms = mem_str.strip().upper()
+            if ms.endswith("G"):
+                need_bytes = int(float(ms[:-1]) * 1024**3)
+            elif ms.endswith("M"):
+                need_bytes = int(float(ms[:-1]) * 1024**2)
+            else:
+                need_bytes = int(ms)
+            st = os.statvfs(shm_dir)
+            free_bytes = st.f_bavail * st.f_frsize
+            if free_bytes >= need_bytes + 512 * 1024 * 1024:
+                ram_path = cand
+            else:
+                print(
+                    f"[vphone-vm] WARNING: {shm_dir} has only {free_bytes // (1024**2)} MiB free "
+                    f"(need {(need_bytes // (1024**2)) + 512} MiB); falling back to {ram_path}",
+                    file=sys.stderr,
+                )
+        except Exception as e:
+            print(f"[vphone-vm] WARNING: statvfs({shm_dir}) failed ({e}); falling back to {ram_path}", file=sys.stderr)
+    for _s in (vsock_path, vusb_path, qmp_path, ram_path):
+        try:
+            os.unlink(_s)
+        except FileNotFoundError:
+            pass
+    vusb_ctrl_path = os.path.join(sock_dir, "ctrl.sock")
+    usbmuxd_path = os.path.join(sock_dir, "mux.sock")
+
+    if not args.dfu:
+        sc = cfg.get("screenConfig") or {}
+        w = int(sc.get("width") or 1290)
+        h = int(sc.get("height") or 2796)
+        ppi = int(sc.get("pixelsPerInch") or 460)
+        gfx_res_file = os.path.join(vm_dir, "gfx-res")
+        if os.path.exists(gfx_res_file):
+            gfx_res = open(gfx_res_file).read().strip() or f"{w}x{h}"
+        else:
+            gfx_res = os.environ.get("GFX_RES", f"{w}x{h}")
+
+        machine += f",gfx-device=apple-gfx-mmio,memory-backend=ram0,gfx-modes={gfx_res}@60"
+        qemu_args += [
+            "-object", f"memory-backend-file,id=ram0,size={mem_str},mem-path={ram_path},share=on,align=2M,discard-data=on",
+            "-global", f"apple-gfx-mmio.resolution={gfx_res}",
+            "-global", f"apple-gfx-mmio.pixels-per-inch={ppi}",
+            "-global", f"apple-gfx-mmio.process-isolation={os.environ.get('GFX_ISOLATION', 'on')}",
+            "-device", f"virtio-vsock-uds-pci,guest-cid=3,uds-path={vsock_path}",
+        ]
+        env["REIMS_VGPU_WINDOW"] = "0" if args.headless else "1"
+        env["REIMS_VGPU_WINDOW_TITLE"] = f"vphone - {os.path.basename(vm_dir)}"
+        census_dir = env.setdefault("REIMS_VGPU_CENSUS_DIR", os.path.join(vm_dir, ".census"))
+        if census_dir:
+            os.makedirs(census_dir, exist_ok=True)
+    else:
+        qemu_args += [
+            "-chardev", f"socket,id=vusb,path={vusb_path},server=on,wait=off",
+            "-global", "vresearch-vusb.chardev=vusb",
+        ]
+
+    if args.kernel_debug_port:
+        qemu_args += ["-gdb", f"tcp:127.0.0.1:{args.kernel_debug_port}"]
+
+    qemu_args[1:1] = ["-M", machine]
+
+    children = []
+    qemu_proc = None
+
+    def shutdown_all(*_a):
+        for p in reversed(children):
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+        if qemu_proc and qemu_proc.poll() is None:
+            try:
+                qemu_proc.terminate()
+            except Exception:
+                pass
+
+    signal.signal(signal.SIGTERM, shutdown_all)
+    signal.signal(signal.SIGINT, shutdown_all)
+
+    ctrl_sock_path = os.path.join(vm_dir, "vphone.sock")
+    if len(ctrl_sock_path.encode("utf-8")) > 95:
+        ctrl_sock_path = os.path.join(sock_dir, "vphone.sock")
+    qemu_args += ["-qmp", f"unix:{qmp_path},server=on,wait=off"]
+    sc_disp = cfg.get("screenConfig") or {}
+    disp_wh = (int(sc_disp.get("width") or 1179), int(sc_disp.get("height") or 2556))
+    ctrl_srv = ControlSocketServer(
+        ctrl_sock_path,
+        None if args.dfu else vsock_path,
+        shutdown_all,
+        qmp_path=qmp_path,
+        vm_name=os.path.basename(vm_dir),
+        display_size=disp_wh,
+    )
+    ctrl_srv.start()
+    if not args.dfu:
+        _start_post_boot_helper(vsock_path, unlock_at_startup=bool(cfg.get("unlockAtStartup")))
+
+    try:
+        mode_lbl = 'DFU' if args.dfu else 'normal'
+        log(f'launching QEMU ({mode_lbl}): {" ".join(qemu_args[:12])} ...')
+        qemu_proc = subprocess.Popen(qemu_args, env=env)
+        if args.dfu:
+            mux_proc = subprocess.Popen([
+                sys.executable, VUSB_MUXD,
+                "--vusb-sock", vusb_path,
+                "--ctrl-sock", vusb_ctrl_path,
+                "--usbmuxd-sock", usbmuxd_path,
+            ], env=env)
+            children.append(mux_proc)
+            try:
+                active_tmp = f"/tmp/vphone-active-vusb.{os.getpid()}.tmp"
+                with open(active_tmp, "w", encoding="utf-8") as af:
+                    json.dump({
+                        "ecid": f"{ecid:016X}",
+                        "ctrl_sock": vusb_ctrl_path,
+                        "usbmuxd_sock": usbmuxd_path,
+                        "vm_dir": vm_dir,
+                        "pid": os.getpid(),
+                    }, af)
+                os.chmod(active_tmp, 0o666)
+                os.replace(active_tmp, "/tmp/vphone-active-vusb.json")
+            except Exception as e:
+                log(f"warn: could not write /tmp/vphone-active-vusb.json: {e}")
+        rc = qemu_proc.wait()
+        sys.exit(rc)
+    finally:
+        ctrl_srv.stop()
+        shutdown_all()
+        for p in children:
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        try:
+            os.unlink(ram_path)
+        except FileNotFoundError:
+            pass
+        if args.dfu:
+            try:
+                if os.path.exists("/tmp/vphone-active-vusb.json"):
+                    meta = json.load(open("/tmp/vphone-active-vusb.json", "r", encoding="utf-8"))
+                    if meta.get("pid") == os.getpid():
+                        os.unlink("/tmp/vphone-active-vusb.json")
+            except Exception:
+                pass
+        for sockf in (vsock_path, vusb_path, vusb_ctrl_path, usbmuxd_path, ram_path):
+            if os.path.exists(sockf):
+                try:
+                    os.unlink(sockf)
+                except Exception:
+                    pass
+        try:
+            os.rmdir(sock_dir)
+        except OSError:
+            pass
+
+if __name__ == "__main__":
+    main()
