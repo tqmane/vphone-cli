@@ -6,7 +6,11 @@ import Foundation
 /// bypass the check.
 nonisolated enum VPhoneLaunchpadQEMUMode {
     static var isActive: Bool {
-        if FileManager.default.isExecutableFile(atPath: "/Users/probe/vphone-runtime/bin/vphone-vm") {
+        let userRuntime = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("vphone-runtime/bin/vphone-vm").path
+        if FileManager.default.isExecutableFile(atPath: userRuntime)
+            || FileManager.default.isExecutableFile(atPath: "/usr/local/bin/vphone-vm")
+        {
             return true
         }
         let root = URL(fileURLWithPath: "/Library/Application Support/vphone-launchpad/Bundles", isDirectory: true)

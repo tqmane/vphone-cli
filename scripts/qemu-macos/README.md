@@ -95,3 +95,13 @@ vphone-launchpad-cli guest rpc iphone bootstrap.status
   - `VPHONE_DISK_CACHE=unsafe` — QEMU ディスクキャッシュモード（デフォルト `unsafe`）
   - `REIMS_VGPU_STATS=1` — 1 秒ごとのフレームレート統計出力
 
+
+
+## VPhoneLaunchpad GUI Parity (Lakr 同一操作感)
+
+iPhone の画面表示ウィンドウ（QEMU + `reims-vgpu` Metal）以外の操作感は、オリジナルの **VPhoneLaunchpad.app** および **`vphone-launchpad-cli`** と完全に揃えられています:
+
+- **稼働状態のリアルタイム認識**: `VPhoneLaunchpadDiskHolder` / `VPhoneProcessHolder` が `qemu-system-aarch64` を認識するため、起動・停止・強制終了・`vphone-launchpad-cli status` / `vm list` がオリジナルと同様に機能します。
+- **`vphone.sock` 全制御コマンド互換**: `ping`, `rpc`, `stop`, QMP 連携 `pause` / `resume` / `network`, ストリーミング `push` / `pull`, `screenshot`, `tap`, `swipe`, `key`, `type` をサポート。
+- **ゲストシステムシートからのパッケージ環境管理**: VPhoneLaunchpad の「ゲストシステム…」シートから既存 VM に対してもワンクリックで RootHide（Irisin）および `owngoal-bootstrap-vphone` を導入可能。
+- **初回起動時の TCG 自動チューニング**: `vphone-vm` が初回起動時に `FBLaunchWatchdogScale = 6.0` を自動適用し、壁紙・ウィジェットの描画を安定化します。

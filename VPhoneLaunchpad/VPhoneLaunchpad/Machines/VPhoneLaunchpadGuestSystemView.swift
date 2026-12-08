@@ -46,6 +46,10 @@ struct VPhoneLaunchpadGuestSystemView: View {
     /// What the last change did, under its section.
     @State private var profileNote: String?
     @State private var appsNote: String?
+    @State private var bootstrapInstalled: Bool?
+    @State private var bootstrapLayout: String?
+    @State private var bootstrapRoot: String?
+    @State private var bootstrapNote: String?
     @State private var error: VPhoneLaunchpadError?
 
     private var library: VPhoneLaunchpadMachineLibrary {
@@ -81,6 +85,7 @@ struct VPhoneLaunchpadGuestSystemView: View {
                     }
                 } else {
                     servicesSection
+                    packageEnvironmentSection
                     appsSection
                 }
             }
@@ -147,6 +152,55 @@ struct VPhoneLaunchpadGuestSystemView: View {
     /// no longer reports: switching to None clears its record.
     private var needsRestart: Bool {
         profile?.rebootRequired == true || restartPending
+    }
+
+    // MARK: - Package Environment
+
+    private var packageEnvironmentSection: some View {
+        Section {
+            if let bootstrapInstalled {
+                LabeledContent("Bootstrap") {
+                    if bootstrapInstalled {
+                        Text(verbatim: (bootstrapLayout ?? "roothide") + " (Irisin)")
+                    } else {
+                        Text("Not Installed").foregroundStyle(.secondary)
+                    }
+                }
+                if let bootstrapRoot, !bootstrapRoot.isEmpty {
+                    LabeledContent("Root") {
+                        Text(verbatim: bootstrapRoot)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                HStack {
+                    Spacer()
+                    if !bootstrapInstalled {
+                        Button("Install Bootstrap (RootHide)") {
+                            Task { await installBootstrap() }
+                        }
+                        .disabled(isWorking)
+                    }
+                    Button("Install OwnGoal Packages") {
+                        Task { await installBootstrapPackages() }
+                    }
+                    .disabled(isWorking || !bootstrapInstalled)
+                }
+            } else {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+            }
+        } header: {
+            Text("Package Environment")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Installs the RootHide bootstrap (Irisin) and owngoal-bootstrap-vphone (apt, dpkg, bash, zsh, sudo, OpenSSH, curl, git, uikittools).")
+                if let bootstrapNote {
+                    Text(verbatim: bootstrapNote)
+                }
+            }
+            .foregroundStyle(.secondary)
+        }
     }
 
     // MARK: - Apps
@@ -221,6 +275,13 @@ struct VPhoneLaunchpadGuestSystemView: View {
             restartPending = await library.isGuestRestartPending(machine)
             removedApps = try await VPhoneLaunchpadRemovedApp.list(library.guestCall(machine, "apps.removed_system"))
             selectedApps.formIntersection(Set(removedApps?.map(\.id) ?? []))
+            if let insp = try? await library.guestCall(machine, "bootstrap.inspect") {
+                bootstrapInstalled = insp["installed"] as? Bool ?? false
+                bootstrapLayout = insp["layout"] as? String
+                bootstrapRoot = insp["jbroot"] as? String
+            } else {
+                bootstrapInstalled = false
+            }
         } catch {
             loadError = VPhoneLaunchpadError.message(for: error)
         }
@@ -298,5 +359,49 @@ struct VPhoneLaunchpadGuestSystemView: View {
             self.error = VPhoneLaunchpadError(String(localized: "Unable to Restore the Apps"), detail: VPhoneLaunchpadError.message(for: error))
         }
         removedApps = try? await VPhoneLaunchpadRemovedApp.list(library.guestCall(machine, "apps.removed_system"))
+    }
+
+    private func installBootstrap() async {
+        isWorking = true
+        defer { isWorking = false }
+        bootstrapNote = String(localized: "Installing RootHide bootstrap (Irisin)…")
+        do {
+            _ = try await library.guestCall(machine, "bootstrap.install", ["layout": "roothide"], timeout: 120)
+        } catch {
+            self.error = VPhoneLaunchpadError(String(localized: "Unable to Install Bootstrap"), detail: VPhoneLaunchpadError.message(for: error))
+            bootstrapNote = nil
+            return
+        }
+        if let insp = try? await library.guestCall(machine, "bootstrap.inspect") {
+            bootstrapInstalled = insp["installed"] as? Bool ?? false
+            bootstrapLayout = insp["layout"] as? String
+            bootstrapRoot = insp["jbroot"] as? String
+        }
+        bootstrapNote = String(localized: "RootHide bootstrap (Irisin) installed.")
+    }
+
+    private func installBootstrapPackages() async {
+        isWorking = true
+        defer { isWorking = false }
+        bootstrapNote = String(localized: "Installing owngoal-bootstrap-vphone…")
+        _ = try? await library.guestCall(machine, "bootstrap.packages", [:], timeout: 120)
+        for _ in 0 ..< 60 {
+            try? await Task.sleep(for: .seconds(5))
+            guard isRunning else { return }
+            if let st = try? await library.guestCall(machine, "bootstrap.status", [:], timeout: 15) {
+                let phase = (st["phase"] as? String ?? "").lowercased()
+                if phase == "completed" || phase == "idle" || phase == "done" {
+                    bootstrapNote = String(localized: "owngoal-bootstrap-vphone installed.")
+                    return
+                }
+                if phase == "failed" || phase == "error" {
+                    let msg = st["error"] as? String ?? st["message"] as? String ?? "Failed"
+                    self.error = VPhoneLaunchpadError(String(localized: "Unable to Install Bootstrap Packages"), detail: msg)
+                    bootstrapNote = nil
+                    return
+                }
+            }
+        }
+        bootstrapNote = String(localized: "Package installation is still running in the guest.")
     }
 }

@@ -199,7 +199,101 @@ if [[ -f "$DEV_ROOT/vphone-cli/scripts/qemu-macos/vusb-muxd.c" ]]; then
   clang -O2 -Wall -o "$RUNTIME_BIN/vusb-muxd" "$DEV_ROOT/vphone-cli/scripts/qemu-macos/vusb-muxd.c"
 fi
 
-# 6. Wire VPhoneLaunchpad's VPhone.bundle to launch the QEMU runtime seamlessly
+# 6. Build & install VPhoneLaunchpad.app (native x86_64 GUI manager) and wire VPhone.bundle
+build_launchpad_and_cli() {
+  if ! command -v xcodebuild >/dev/null 2>&1; then
+    warn "xcodebuild not found; skipping VPhoneLaunchpad.app & vphone-cli rebuild."
+    return 0
+  fi
+  local swift_flags='$(inherited) -Xfrontend -disable-sandbox'
+  if [[ ! -d "/Applications/VPhoneLaunchpad.app" || "${REBUILD_LAUNCHPAD:-0}" == "1" ]]; then
+    log "Building VPhoneLaunchpad.app (Release x86_64)..."
+    local lp_dd="/tmp/vphone-lp-dd"
+    rm -rf "$lp_dd"
+    (
+      cd "$DEV_ROOT/vphone-cli"
+      xcodebuild         -project VPhoneLaunchpad/VPhoneLaunchpad.xcodeproj         -scheme VPhoneLaunchpad         -configuration Release         -destination "generic/platform=macOS"         ARCHS="x86_64" ONLY_ACTIVE_ARCH=NO         CODE_SIGNING_ALLOWED=NO         "OTHER_SWIFT_FLAGS=$swift_flags"         -derivedDataPath "$lp_dd"         -jobs 4 build
+    )
+    local built_app=""
+    for cand in "$lp_dd/Build/Products/Release/vphone-launchpad.app" "$lp_dd/Build/Products/Release/VPhoneLaunchpad.app"; do
+      if [[ -d "$cand" ]]; then built_app="$cand"; break; fi
+    done
+    if [[ -n "$built_app" ]]; then
+      codesign --force --deep --sign - "$built_app"
+      pkill -x vphone-launchpad 2>/dev/null || true
+      sleep 1
+      sudo rm -rf /Applications/VPhoneLaunchpad.app.new /Applications/VPhoneLaunchpad.app.old
+      sudo ditto "$built_app" /Applications/VPhoneLaunchpad.app.new
+      sudo chown -R "$(id -un):staff" /Applications/VPhoneLaunchpad.app.new
+      if [[ -d /Applications/VPhoneLaunchpad.app ]]; then
+        sudo mv /Applications/VPhoneLaunchpad.app /Applications/VPhoneLaunchpad.app.old
+      fi
+      sudo mv /Applications/VPhoneLaunchpad.app.new /Applications/VPhoneLaunchpad.app
+      sudo rm -rf /Applications/VPhoneLaunchpad.app.old
+      sudo mkdir -p /usr/local/bin
+      sudo ln -sf /Applications/VPhoneLaunchpad.app/Contents/MacOS/vphone-launchpad-cli /usr/local/bin/vphone-launchpad-cli
+      log "Installed /Applications/VPhoneLaunchpad.app"
+    fi
+    rm -rf "$lp_dd"
+  fi
+
+  local bundles_root="/Library/Application Support/vphone-launchpad/Bundles"
+  local have_bundle=0
+  if [[ -d "$bundles_root" ]]; then
+    for b in "$bundles_root"/*/VPhone.bundle/Contents/MacOS; do
+      [[ -d "$b" ]] && have_bundle=1
+    done
+  fi
+  if [[ "$have_bundle" -eq 0 || "${REBUILD_CLI:-0}" == "1" ]]; then
+    log "Building vphone-cli (Release x86_64)..."
+    local cli_dd="/tmp/vphone-cli-dd"
+    rm -rf "$cli_dd"
+    (
+      cd "$DEV_ROOT/vphone-cli"
+      xcodebuild         -workspace VPhone.xcworkspace         -scheme vphone-cli         -configuration Release         -destination "generic/platform=macOS"         ARCHS="x86_64" ONLY_ACTIVE_ARCH=NO         CODE_SIGNING_ALLOWED=NO         "OTHER_SWIFT_FLAGS=$swift_flags"         -derivedDataPath "$cli_dd"         -jobs 4 build
+    )
+    local built_cli="$cli_dd/Build/Products/Release/vphone-cli"
+    if [[ -x "$built_cli" ]]; then
+      codesign --force --sign - "$built_cli"
+      local cdhash
+      cdhash="$(codesign -dvvv "$built_cli" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}')"
+      local target_ver="2.19.0-local.00000001"
+      if [[ -d "$bundles_root" ]]; then
+        for d in "$bundles_root"/*; do
+          if [[ -d "$d/VPhone.bundle/Contents/MacOS" ]]; then
+            target_ver="$(basename "$d")"
+            break
+          fi
+        done
+      fi
+      local target_dir="$bundles_root/$target_ver"
+      local target_macos="$target_dir/VPhone.bundle/Contents/MacOS"
+      sudo mkdir -p "$target_macos"
+      sudo cp -f "$built_cli" "$target_macos/vphone-cli"
+      sudo chown "$(id -un):staff" "$target_macos/vphone-cli"
+      sudo chmod 0755 "$target_macos/vphone-cli"
+      sudo python3 - "$target_dir/receipt.json" "$target_ver" "$cdhash" <<'PY'
+import datetime, json, os, sys
+p, ver, ch = sys.argv[1], sys.argv[2], sys.argv[3]
+d = json.load(open(p)) if os.path.exists(p) else {
+    "version": ver,
+    "installedAt": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "sha256": "local-qemu-x86_64",
+    "cdhashes": {},
+}
+d.setdefault("cdhashes", {})["vphone-cli"] = ch
+with open(p, "w") as f:
+    json.dump(d, f, indent=2, sort_keys=True)
+    f.write("\n")
+PY
+      log "Installed vphone-cli into $target_macos"
+    fi
+    rm -rf "$cli_dd"
+  fi
+}
+
+build_launchpad_and_cli
+
 wire_bundle() {
   local bundle_macos="$1"
   if [[ ! -d "$bundle_macos" ]]; then
@@ -221,9 +315,6 @@ if [[ -d "/Library/Application Support/vphone-launchpad/Bundles" ]]; then
   for b in "/Library/Application Support/vphone-launchpad/Bundles"/*/VPhone.bundle/Contents/MacOS; do
     [[ -d "$b" ]] && wire_bundle "$b"
   done
-else
-  warn "VPhoneLaunchpad bundle directory not found yet."
-  warn "Install VPhoneLaunchpad.app + VPhone.bundle, then re-run this script to wire QEMU integration."
 fi
 
 # 7. Configure 6 GiB tmpfs for fast guest RAM backing (/private/tmp/vphone-shm)
