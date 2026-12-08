@@ -107,6 +107,8 @@ def vsock_http_request(vsock_path, method, path, body=None, timeout=15.0):
         s.sendall(req)
 
         resp = bytearray()
+        sep = -1
+        content_length = None
         while True:
             try:
                 chunk = s.recv(65536)
@@ -115,14 +117,29 @@ def vsock_http_request(vsock_path, method, path, body=None, timeout=15.0):
             if not chunk:
                 break
             resp.extend(chunk)
-        sep = resp.find(b"\r\n\r\n")
+            if sep < 0:
+                sep = resp.find(b"\r\n\r\n")
+                if sep >= 0:
+                    for line in resp[:sep].decode("latin1").splitlines()[1:]:
+                        if line.lower().startswith("content-length:"):
+                            try:
+                                content_length = int(line.split(":", 1)[1].strip())
+                            except ValueError:
+                                content_length = None
+            if sep >= 0 and content_length is not None and len(resp) >= sep + 4 + content_length:
+                break
         if sep < 0:
             raise ConnectionError("malformed HTTP response from vphoned")
         header_text = resp[:sep].decode("latin1")
         status_line = header_text.splitlines()[0]
         parts = status_line.split(" ", 2)
         status_code = int(parts[1]) if len(parts) >= 2 else 500
-        return status_code, bytes(resp[sep+4:])
+        body_out = (
+            bytes(resp[sep+4:sep+4+content_length])
+            if content_length is not None
+            else bytes(resp[sep+4:])
+        )
+        return status_code, body_out
     finally:
         s.close()
 
@@ -196,7 +213,7 @@ class ControlSocketServer:
             if not self.vsock_path or not os.path.exists(self.vsock_path):
                 return {"ok": False, "error": "guest not connected"}
             try:
-                code, _ = vsock_http_request(self.vsock_path, "GET", "/v1/health", timeout=3.0)
+                code, _ = vsock_http_request(self.vsock_path, "GET", "/v1/health", timeout=25.0)
                 if code == 200:
                     return {"ok": True}
                 return {"ok": False, "error": f"vphoned health HTTP {code}"}
@@ -290,17 +307,18 @@ def main():
         with open(sep_path, "wb") as f:
             f.truncate(512 * 1024)
 
-    smp = min(int(cfg.get("cpuCount") or 6), 6)
+    smp = int(os.environ.get("VPHONE_SMP") or min(int(cfg.get("cpuCount") or 6), 6))
     mem_bytes = int(cfg.get("memorySize") or (4 * 1024**3))
     # Cap guest RAM inside 16 GiB Golden Gate VM so macOS stays responsive (override via VPHONE_MEM)
     mem_override = os.environ.get("VPHONE_MEM")
     if mem_override:
         mem_str = mem_override
     else:
-        mem_mb = max(2048, min(mem_bytes // (1024 * 1024), 6144))
+        mem_mb = max(2048, min(mem_bytes // (1024 * 1024), 4096))
         mem_str = f"{mem_mb}M"
 
-    tb_size = os.environ.get("TB_SIZE", "1024")
+    tb_size = os.environ.get("TB_SIZE", "2048")
+    disk_cache = os.environ.get("VPHONE_DISK_CACHE", "unsafe")
     machine = f"vresearch101,ecid=0x{ecid:x},sep-rom={seprom_path}"
     serial_file = os.path.join(vm_dir, "serial")
     if os.path.exists(serial_file):
@@ -314,11 +332,11 @@ def main():
         "-smp", f"{smp},maxcpus={smp + 1}",
         "-m", mem_str,
         "-bios", rom_path,
-        "-drive", f"file={nvram_path},if=pflash,format=raw,offset=16384,file.locking=off",
-        "-drive", f"file={disk_path},if=pflash,format=raw,file.locking=off",
-        "-drive", f"file={disk_path},if=none,id=root-pci,format=raw,file.locking=off",
-        "-drive", f"file={nvram_path},if=none,id=aux-pci,format=raw,offset=16384,file.locking=off",
-        "-drive", f"file={sep_path},if=none,id=sep-storage,format=raw,file.locking=off",
+        "-drive", f"file={nvram_path},if=pflash,format=raw,offset=16384,file.locking=off,cache={disk_cache}",
+        "-drive", f"file={disk_path},if=pflash,format=raw,file.locking=off,cache={disk_cache}",
+        "-drive", f"file={disk_path},if=none,id=root-pci,format=raw,file.locking=off,cache={disk_cache}",
+        "-drive", f"file={nvram_path},if=none,id=aux-pci,format=raw,offset=16384,file.locking=off,cache={disk_cache}",
+        "-drive", f"file={sep_path},if=none,id=sep-storage,format=raw,file.locking=off,cache={disk_cache}",
         "-serial", "stdio",
         "-display", "none",
         "-netdev", "user,id=net0",
@@ -341,7 +359,38 @@ def main():
         pass
     vsock_path = os.path.join(sock_dir, "vsock.sock")
     vusb_path = os.path.join(sock_dir, "vusb.sock")
+    shm_dir = "/private/tmp/vphone-shm"
     ram_path = os.path.join(sock_dir, "ram.bin")
+    if os.path.ismount(shm_dir) and os.access(shm_dir, os.W_OK):
+        cand = os.path.join(
+            shm_dir,
+            f"ram-{hashlib.sha256(vm_dir.encode('utf-8')).hexdigest()[:12]}.bin",
+        )
+        try:
+            os.unlink(cand)
+        except FileNotFoundError:
+            pass
+        # Parse target guest RAM bytes from mem_str (e.g. "4096M" or "4G")
+        try:
+            ms = mem_str.strip().upper()
+            if ms.endswith("G"):
+                need_bytes = int(float(ms[:-1]) * 1024**3)
+            elif ms.endswith("M"):
+                need_bytes = int(float(ms[:-1]) * 1024**2)
+            else:
+                need_bytes = int(ms)
+            st = os.statvfs(shm_dir)
+            free_bytes = st.f_bavail * st.f_frsize
+            if free_bytes >= need_bytes + 512 * 1024 * 1024:
+                ram_path = cand
+            else:
+                print(
+                    f"[vphone-vm] WARNING: {shm_dir} has only {free_bytes // (1024**2)} MiB free "
+                    f"(need {(need_bytes // (1024**2)) + 512} MiB); falling back to {ram_path}",
+                    file=sys.stderr,
+                )
+        except Exception as e:
+            print(f"[vphone-vm] WARNING: statvfs({shm_dir}) failed ({e}); falling back to {ram_path}", file=sys.stderr)
     for _s in (vsock_path, vusb_path, ram_path):
         try:
             os.unlink(_s)
@@ -451,6 +500,10 @@ def main():
                     p.kill()
                 except Exception:
                     pass
+        try:
+            os.unlink(ram_path)
+        except FileNotFoundError:
+            pass
         if args.dfu:
             try:
                 if os.path.exists("/tmp/vphone-active-vusb.json"):
