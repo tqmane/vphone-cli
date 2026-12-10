@@ -658,6 +658,7 @@ def main():
     env.setdefault("VPHONE_XPAGE_LINKS", "1")
     env.setdefault("VPHONE_RET_PREFETCH", "2")
     env.setdefault("QEMU_TLB_UNSYNCED", "2")
+    env.setdefault("VPHONE_FAST_CNT", "1")
     env.setdefault("VPHONE_XHCI_NONREMOVABLE", "0x1fe")
 
     vm_hash = hashlib.sha256(vm_dir.encode('utf-8')).hexdigest()[:12]
