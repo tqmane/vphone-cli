@@ -30,7 +30,7 @@ DEV_ROOT="${VPHONE_DEV_ROOT:-$HOME/vphone-dev}"
 export PATH="$DEV_ROOT/deps/bin:$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 RUNTIME_BIN="${VPHONE_RUNTIME_BIN:-$HOME/vphone-runtime/bin}"
 SHM_DIR="/private/tmp/vphone-shm"
-SHM_BYTES="${VPHONE_SHM_BYTES:-6442450944}" # 6 GiB
+SHM_BYTES="${VPHONE_SHM_BYTES:-7516192768}" # 7 GiB (6 GiB guest RAM + headroom)
 
 REIMS_REPO="${VPHONE_REIMS_REPO:-https://github.com/tqmane/reims-vgpu.git}"
 REIMS_BRANCH="${VPHONE_REIMS_BRANCH:-vphone-macos-x86_64}"
@@ -171,7 +171,7 @@ includedir=\${prefix}/include
 Name: reims-vgpu
 Description: Reims virtual GPU host library (Metal)
 Version: 0.1.0
-Libs: -L\${libdir} -lreims_vgpu -framework Metal -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework CoreVideo -framework IOSurface -framework AppKit -framework QuartzCore -lc++
+Libs: -L\${libdir} -lreims_vgpu -framework Metal -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework CoreVideo -framework IOSurface -framework AppKit -framework QuartzCore -framework VideoToolbox -framework CoreMedia -framework Carbon -framework ApplicationServices -framework IOKit -lobjc -lc++
 Cflags: -I\${includedir}
 EOF
 )
@@ -182,7 +182,10 @@ log "Configuring and building qemu-system-aarch64..."
   cd "$DEV_ROOT/qemu"
   export PKG_CONFIG_PATH="$DEV_ROOT/reims-vgpu/target/dist/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
   if [[ ! -f build/build.ninja ]]; then
-    ./configure --target-list=aarch64-softmmu --enable-reims-vgpu --disable-docs --disable-werror
+    local deps_cflags="" deps_ldflags=""
+    [[ -d "$DEV_ROOT/deps/include" ]] && deps_cflags=" -I$DEV_ROOT/deps/include"
+    [[ -d "$DEV_ROOT/deps/lib" ]] && deps_ldflags=" -L$DEV_ROOT/deps/lib"
+    ./configure --target-list=aarch64-softmmu --disable-werror --extra-cflags="-arch x86_64 ${VPHONE_QEMU_CFLAGS:--O3 -march=haswell}${deps_cflags}" --extra-cxxflags="-arch x86_64 ${VPHONE_QEMU_CFLAGS:--O3 -march=haswell}${deps_cflags}" --extra-objcflags="-arch x86_64 ${VPHONE_QEMU_CFLAGS:--O3 -march=haswell}${deps_cflags}" --extra-ldflags="-arch x86_64${deps_ldflags}"
   fi
   ninja -C build qemu-system-aarch64
   cp -f build/qemu-system-aarch64 "$RUNTIME_BIN/qemu-system-aarch64.new"

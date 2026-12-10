@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import plistlib
 import secrets
 import signal
@@ -321,13 +322,18 @@ class ControlSocketServer:
         self.paused = False
         self.running = True
         self.srv = None
+        self._sock_ino = None
 
     def start(self):
-        if os.path.exists(self.sock_path):
+        if os.path.lexists(self.sock_path):
             os.unlink(self.sock_path)
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(self.sock_path)
         os.chmod(self.sock_path, 0o666)
+        try:
+            self._sock_ino = os.stat(self.sock_path).st_ino
+        except OSError:
+            self._sock_ino = None
         self.srv.listen(32)
         self.srv.settimeout(1.0)
         t = threading.Thread(target=self._loop, daemon=True)
@@ -340,10 +346,11 @@ class ControlSocketServer:
                 self.srv.close()
             except Exception:
                 pass
-        if os.path.exists(self.sock_path):
+        if os.path.lexists(self.sock_path):
             try:
-                os.unlink(self.sock_path)
-            except Exception:
+                if self._sock_ino is None or os.stat(self.sock_path).st_ino == self._sock_ino:
+                    os.unlink(self.sock_path)
+            except OSError:
                 pass
 
     def _loop(self):
@@ -526,11 +533,11 @@ def _start_post_boot_helper(vsock_path, unlock_at_startup=False):
             time.sleep(3.0)
         else:
             return
-        # Apply standard NSUserDefaults FrontBoard watchdog scale for TCG (non-invasive, 60s instead of 10s)
-        for domain in ("com.apple.SpringBoard", "com.apple.springboard", "com.apple.frontboard"):
+        # Apply standard NSUserDefaults FrontBoard watchdog scale for TCG (40x prevents 0x8BADF00D wallpaper/widget kills on iOS 26/27)
+        for domain in ("NSGlobalDomain", "com.apple.SpringBoard", "com.apple.springboard", "com.apple.frontboard", "com.apple.PosterBoard", "com.apple.chronod"):
             for key in ("FBLaunchWatchdogScale", "FBLaunchWatchdogFirstPartyScale", "FBLaunchWatchdogResumeScale", "FBLaunchWatchdogScaleOverride"):
                 try:
-                    payload = json.dumps({"method": "settings.set", "params": {"domain": domain, "key": key, "value": 6.0}})
+                    payload = json.dumps({"method": "settings.set", "params": {"domain": domain, "key": key, "value": 40.0, "type": "float"}})
                     vsock_http_request(vsock_path, "POST", "/v1/rpc", body=payload, timeout=15.0)
                 except Exception:
                     pass
@@ -651,9 +658,11 @@ def main():
     env.setdefault("VPHONE_XPAGE_LINKS", "1")
     env.setdefault("VPHONE_RET_PREFETCH", "2")
     env.setdefault("QEMU_TLB_UNSYNCED", "2")
+    env.setdefault("VPHONE_FAST_CNT", "1")
     env.setdefault("VPHONE_XHCI_NONREMOVABLE", "0x1fe")
 
-    sock_dir = f"/tmp/vp-{hashlib.sha256(vm_dir.encode('utf-8')).hexdigest()[:12]}"
+    vm_hash = hashlib.sha256(vm_dir.encode('utf-8')).hexdigest()[:12]
+    sock_dir = f"/tmp/vp-{vm_hash}-{os.getpid()}"
     os.makedirs(sock_dir, mode=0o777, exist_ok=True)
     try:
         os.chmod(sock_dir, 0o777)
@@ -665,13 +674,29 @@ def main():
     shm_dir = "/private/tmp/vphone-shm"
     ram_path = os.path.join(sock_dir, "ram.bin")
     if os.path.ismount(shm_dir) and os.access(shm_dir, os.W_OK):
-        cand = os.path.join(
-            shm_dir,
-            f"ram-{hashlib.sha256(vm_dir.encode('utf-8')).hexdigest()[:12]}.bin",
-        )
+        cand = os.path.join(shm_dir, f"ram-{vm_hash}-{os.getpid()}.bin")
+        # Clean up stale ram files from dead previous runs of this VM
         try:
-            os.unlink(cand)
-        except FileNotFoundError:
+            for entry in os.listdir(shm_dir):
+                if entry == f"ram-{vm_hash}.bin":
+                    try:
+                        os.unlink(os.path.join(shm_dir, entry))
+                    except OSError:
+                        pass
+                elif entry.startswith(f"ram-{vm_hash}-") and entry.endswith(".bin"):
+                    pid_part = entry[len(f"ram-{vm_hash}-"):-4]
+                    if pid_part.isdigit() and int(pid_part) != os.getpid():
+                        old_pid = int(pid_part)
+                        try:
+                            os.kill(old_pid, 0)
+                        except ProcessLookupError:
+                            try:
+                                os.unlink(os.path.join(shm_dir, entry))
+                            except OSError:
+                                pass
+                        except PermissionError:
+                            pass
+        except OSError:
             pass
         # Parse target guest RAM bytes from mem_str (e.g. "4096M" or "4G")
         try:
@@ -682,16 +707,23 @@ def main():
                 need_bytes = int(float(ms[:-1]) * 1024**2)
             else:
                 need_bytes = int(ms)
-            st = os.statvfs(shm_dir)
-            free_bytes = st.f_bavail * st.f_frsize
-            if free_bytes >= need_bytes + 512 * 1024 * 1024:
-                ram_path = cand
-            else:
-                print(
-                    f"[vphone-vm] WARNING: {shm_dir} has only {free_bytes // (1024**2)} MiB free "
-                    f"(need {(need_bytes // (1024**2)) + 512} MiB); falling back to {ram_path}",
-                    file=sys.stderr,
-                )
+            headroom_bytes = 128 * 1024 * 1024
+            deadline = time.monotonic() + 20.0
+            free_bytes = 0
+            while True:
+                st = os.statvfs(shm_dir)
+                free_bytes = st.f_bavail * st.f_frsize
+                if free_bytes >= need_bytes + headroom_bytes:
+                    ram_path = cand
+                    break
+                if time.monotonic() >= deadline:
+                    print(
+                        f"[vphone-vm] WARNING: {shm_dir} has only {free_bytes // (1024**2)} MiB free "
+                        f"(need {(need_bytes + headroom_bytes) // (1024**2)} MiB) after 20s wait; falling back to {ram_path}",
+                        file=sys.stderr,
+                    )
+                    break
+                time.sleep(0.25)
         except Exception as e:
             print(f"[vphone-vm] WARNING: statvfs({shm_dir}) failed ({e}); falling back to {ram_path}", file=sys.stderr)
     for _s in (vsock_path, vusb_path, qmp_path, ram_path):
@@ -723,6 +755,8 @@ def main():
         ]
         env["REIMS_VGPU_WINDOW"] = "0" if args.headless else "1"
         env["REIMS_VGPU_WINDOW_TITLE"] = f"vphone - {os.path.basename(vm_dir)}"
+        if os.path.exists(os.path.join(vm_dir, ".vgpu-stats")):
+            env["REIMS_VGPU_STATS"] = "1"
         census_dir = env.setdefault("REIMS_VGPU_CENSUS_DIR", os.path.join(vm_dir, ".census"))
         if census_dir:
             os.makedirs(census_dir, exist_ok=True)
@@ -827,12 +861,16 @@ def main():
     finally:
         ctrl_srv.stop()
         shutdown_all()
-        for p in children:
+        wait_procs = list(children)
+        if qemu_proc is not None and qemu_proc not in wait_procs:
+            wait_procs.append(qemu_proc)
+        for p in wait_procs:
             try:
-                p.wait(timeout=3)
+                p.wait(timeout=5)
             except Exception:
                 try:
                     p.kill()
+                    p.wait(timeout=2)
                 except Exception:
                     pass
         try:
@@ -853,10 +891,7 @@ def main():
                     os.unlink(sockf)
                 except Exception:
                     pass
-        try:
-            os.rmdir(sock_dir)
-        except OSError:
-            pass
+        shutil.rmtree(sock_dir, ignore_errors=True)
 
 if __name__ == "__main__":
     main()
