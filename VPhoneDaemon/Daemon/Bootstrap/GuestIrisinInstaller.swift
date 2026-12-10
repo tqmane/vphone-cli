@@ -95,19 +95,23 @@ enum GuestIrisinInstaller {
         var installation: (layout: String, root: String)?
         do {
             installation = try completedBootstrap()
-            if let installation, installation.layout == "roothide" {
-                let base = try repairRootHide(root: installation.root)
-                if base["created"] as? [String] != [] || base["deferred"] as? [String] != [] {
-                    NSLog("vphoned: RootHide bootstrap base: %@", String(describing: base))
-                }
-            }
         } catch {
-            NSLog("vphoned: could not repair RootHide bootstrap: %@", String(describing: error))
+            NSLog("vphoned: could not inspect bootstrap: %@", String(describing: error))
         }
         if let installation {
-            watchBootstrapPackages(layout: installation.layout, root: installation.root)
-            // Off the startup path: the server should not wait for launchd.
-            DispatchQueue.global().async {
+            // Off the startup path: the server should not wait for RootHide tree scans or launchd.
+            DispatchQueue.global(qos: .utility).async {
+                if installation.layout == "roothide" {
+                    do {
+                        let base = try repairRootHideIfNeeded(root: installation.root)
+                        if base["created"] as? [String] != [] || base["deferred"] as? [String] != [] {
+                            NSLog("vphoned: RootHide bootstrap base: %@", String(describing: base))
+                        }
+                    } catch {
+                        NSLog("vphoned: could not repair RootHide bootstrap: %@", String(describing: error))
+                    }
+                }
+                watchBootstrapPackages(layout: installation.layout, root: installation.root)
                 loadBootstrapDaemons(layout: installation.layout, root: installation.root)
             }
         }

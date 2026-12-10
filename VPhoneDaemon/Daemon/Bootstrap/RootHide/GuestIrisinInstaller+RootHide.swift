@@ -46,15 +46,54 @@ extension GuestIrisinInstaller {
         return roothideRoot
     }
 
-    /// Runs at install and on every vphoned start: the loader links, dylib
-    /// ad-hoc signatures, then the bootstrap base. Returns the base report.
+    private static let repairStampName = ".vphone_roothide_repair_v1"
+
+    private static func isSymbolicLink(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFLNK)
+    }
+
+    private static func rootHideRepairFingerprint(root: String) -> String? {
+        guard isSymbolicLink(root + "/.jbroot"),
+              isSymbolicLink(root + "/usr/lib/.jbroot")
+        else { return nil }
+        var info = stat()
+        let statusPath = root + "/Library/dpkg/status"
+        guard lstat(statusPath, &info) == 0,
+              (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG)
+        else { return nil }
+        return "\(info.st_dev):\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
+    }
+
+    private static func writeRootHideRepairStamp(root: String) {
+        guard let fingerprint = rootHideRepairFingerprint(root: root) else { return }
+        try? fingerprint.write(toFile: root + "/" + repairStampName, atomically: true, encoding: .utf8)
+    }
+
+    /// Skips the full Mach-O link and ad-hoc signature tree walk on startup
+    /// when `Library/dpkg/status` and the core `.jbroot` symlinks match the
+    /// last completed repair.
+    static func repairRootHideIfNeeded(root: String) throws -> [String: Any] {
+        if let expected = rootHideRepairFingerprint(root: root),
+           (try? String(contentsOfFile: root + "/" + repairStampName, encoding: .utf8)) == expected
+        {
+            return ["created": [String](), "deferred": [String](), "cached": true]
+        }
+        return try repairRootHide(root: root)
+    }
+
+    /// Runs at install and whenever the startup stamp is missing or stale:
+    /// the loader links, dylib ad-hoc signatures, then the bootstrap base.
+    /// Returns the base report.
     static func repairRootHide(root: String) throws -> [String: Any] {
         try ensureRootHideLinks(root: root)
         let resigned = ensureRootHideDylibSignatures(root: root)
         if !resigned.isEmpty {
             NSLog("vphoned: RootHide ad-hoc re-signed dylibs: %@", resigned.joined(separator: ", "))
         }
-        return try ensureRootHideBase(root: root)
+        let base = try ensureRootHideBase(root: root)
+        writeRootHideRepairStamp(root: root)
+        return base
     }
 }
 
@@ -219,6 +258,7 @@ extension GuestIrisinInstaller {
         }
         do {
             let base = try ensureRootHideBase(root: root)
+            writeRootHideRepairStamp(root: root)
             if base["created"] as? [String] != [] {
                 NSLog("vphoned: RootHide bootstrap base: %@", String(describing: base))
             }
